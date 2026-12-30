@@ -7,11 +7,12 @@ namespace Launcher.App.Services;
 
 public sealed record OllamaStartResult(bool Success, string Message);
 
-public sealed class OllamaProcessService
+public sealed class OllamaProcessService : IDisposable
 {
     private readonly IAIProvider _provider;
     private readonly SemaphoreSlim _startLock = new(1, 1);
     private Process? _process;
+    private bool _disposed;
 
     public OllamaProcessService(IAIProvider provider)
     {
@@ -105,5 +106,14 @@ public sealed class OllamaProcessService
         };
 
         return candidates.FirstOrDefault(File.Exists) ?? "ollama";
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _process?.Dispose();
+        _process = null;
+        _startLock.Dispose();
     }
 }

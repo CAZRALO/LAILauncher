@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Enumeration;
 using Launcher.SDK;
 using Launcher.Core.Search;
 using Launcher.Core.Actions;
@@ -8,24 +10,46 @@ using Launcher.Database.Repositories;
 
 namespace Launcher.Indexer;
 
-public class FileIndexer : ISearchProvider
+public class FileIndexer : ISearchProvider, IDisposable
 {
     private sealed class CachedFileEntry
     {
         public required FileEntity File { get; init; }
         public required string NormalizedName { get; init; }
-        public required string? UnaccentName { get; init; }
+        public required string UnaccentName { get; init; }
+        public required string FuzzyNormalizedName { get; init; }
+        public required string UnaccentFuzzyNormalizedName { get; init; }
         public required bool HasNonAscii { get; init; }
     }
+
+    private const int DefaultMaxDepth = 2;
+    private const int DefaultMaxFiles = 5000;
+    private const int MaxTopResults = 50;
+    private const int WatcherDebounceMs = 500;
 
     private readonly IFileRepository _fileRepository;
     private readonly List<FileEntity> _cachedFiles = [];
     private volatile CachedFileEntry[] _cachedSnapshot = [];
     private readonly object _lock = new();
+
+    private readonly List<FileSystemWatcher> _watchers = [];
+    private readonly ConcurrentDictionary<string, bool> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
+    private Timer? _watcherFlushTimer;
+    private int _isFlushingChanges;
+    private volatile bool _disposed;
+
     private static readonly HashSet<string> ExecutableExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".exe", ".bat", ".cmd", ".ps1", ".msi", ".msc", ".vbs"
     };
+
+    private static readonly HashSet<string> PdfExtensions = new(StringComparer.OrdinalIgnoreCase) { ".pdf" };
+    private static readonly HashSet<string> DocExtensions = new(StringComparer.OrdinalIgnoreCase) { ".docx", ".doc", ".pdf", ".txt", ".md", ".rtf", ".odt" };
+    private static readonly HashSet<string> SheetExtensions = new(StringComparer.OrdinalIgnoreCase) { ".xlsx", ".xls", ".csv", ".tsv" };
+    private static readonly HashSet<string> SlideExtensions = new(StringComparer.OrdinalIgnoreCase) { ".pptx", ".ppt" };
+    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico" };
+    private static readonly HashSet<string> CodeExtensions = new(StringComparer.OrdinalIgnoreCase) { ".cs", ".py", ".js", ".ts", ".html", ".css", ".json", ".xml", ".sql", ".cpp", ".c", ".h" };
+    private static readonly HashSet<string> ArchiveExtensions = new(StringComparer.OrdinalIgnoreCase) { ".zip", ".rar", ".7z", ".tar", ".gz" };
 
     private static readonly HashSet<string> IgnoredDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -43,33 +67,47 @@ public class FileIndexer : ISearchProvider
         _fileRepository = fileRepository;
     }
 
+    private static CachedFileEntry BuildCachedEntry(FileEntity file)
+    {
+        var hasNonAscii = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(file.Name.AsSpan());
+        var unaccentName = hasNonAscii ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(file.Name) : file.Name;
+        var fuzzyNorm = FuzzyMatcher.Normalize(file.Name);
+        var unaccentFuzzyNorm = ReferenceEquals(unaccentName, file.Name) ? fuzzyNorm : FuzzyMatcher.Normalize(unaccentName);
+
+        return new CachedFileEntry
+        {
+            File = file,
+            NormalizedName = SemanticMatcher.NormalizeText(file.Name),
+            UnaccentName = unaccentName,
+            FuzzyNormalizedName = fuzzyNorm,
+            UnaccentFuzzyNormalizedName = unaccentFuzzyNorm,
+            HasNonAscii = hasNonAscii
+        };
+    }
+
     private void UpdateCache(IEnumerable<FileEntity> files)
     {
         lock (_lock)
         {
             _cachedFiles.Clear();
             _cachedFiles.AddRange(files);
-            _cachedSnapshot = _cachedFiles.Select(f =>
+            var snapshot = new CachedFileEntry[_cachedFiles.Count];
+            for (int i = 0; i < _cachedFiles.Count; i++)
             {
-                var hasNonAscii = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(f.Name.AsSpan());
-                return new CachedFileEntry
-                {
-                    File = f,
-                    NormalizedName = SemanticMatcher.NormalizeText(f.Name),
-                    UnaccentName = hasNonAscii ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(f.Name) : f.Name,
-                    HasNonAscii = hasNonAscii
-                };
-            }).ToArray();
+                snapshot[i] = BuildCachedEntry(_cachedFiles[i]);
+            }
+            _cachedSnapshot = snapshot;
         }
     }
 
     public async Task InitializeAsync()
     {
         // 1. Load cached files from database
-        var existing = await _fileRepository.GetRecentAsync(5000);
+        var existing = await _fileRepository.GetRecentAsync(DefaultMaxFiles);
         UpdateCache(existing);
 
-        // 2. Scan standard user directories in background
+        // 2. Watch user directories for incremental updates & run initial background scan
+        StartWatching();
         _ = Task.Run(async () =>
         {
             try
@@ -83,11 +121,11 @@ public class FileIndexer : ISearchProvider
         });
     }
 
-    public async Task ScanUserDirectoriesAsync()
+    public static List<string> GetDefaultScanFolders()
     {
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var foldersToScan = new List<string>
-        {
+        string[] candidates =
+        [
             Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
             Path.Combine(userProfile, "Downloads"),
@@ -98,117 +136,545 @@ public class FileIndexer : ISearchProvider
             Path.Combine(userProfile, "Projects"),
             Path.Combine(userProfile, "Developer"),
             Path.Combine(userProfile, "workspace")
-        };
+        ];
 
-        var scanned = new List<FileEntity>();
+        var folders = new List<string>(candidates.Length);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var folder in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder) && seen.Add(folder))
+            {
+                folders.Add(folder);
+            }
+        }
+        return folders;
+    }
+
+    public async Task ScanUserDirectoriesAsync()
+    {
+        var foldersToScan = GetDefaultScanFolders();
+        if (foldersToScan.Count == 0)
+            return;
+
+        var scanned = new List<FileEntity>(1024);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-        foreach (var folder in foldersToScan)
+        // Group folders by drive root so elevated NTFS volumes use one USN enumeration pass per drive
+        var byDrive = foldersToScan.GroupBy(f => Path.GetPathRoot(f) ?? string.Empty, StringComparer.OrdinalIgnoreCase);
+        foreach (var driveGroup in byDrive)
         {
-            if (!Directory.Exists(folder))
-                continue;
+            if (scanned.Count >= DefaultMaxFiles)
+                break;
 
-            // Index root special directory itself
-            try
+            var driveFolders = driveGroup.ToList();
+            var remaining = DefaultMaxFiles - scanned.Count;
+            List<FileEntity>? usnResults = null;
+
+            if (IsNtfsDrive(driveGroup.Key))
             {
-                var dirInfo = new DirectoryInfo(folder);
-                scanned.Add(new FileEntity
+                try
                 {
-                    Id = Guid.NewGuid().ToString("N"),
-                    Name = dirInfo.Name,
-                    Path = dirInfo.FullName,
-                    Extension = null,
-                    SizeBytes = 0,
-                    IsDirectory = true,
-                    ModifiedTime = new DateTimeOffset(dirInfo.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
-                    IndexedAt = now
-                });
-            }
-            catch
-            {
-                // Ignore
+                    usnResults = NtfsUsnScanner.TryScanVolumeRoots(
+                        driveGroup.Key,
+                        driveFolders,
+                        IgnoredDirectoryNames,
+                        DefaultMaxDepth,
+                        remaining,
+                        now);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[FileIndexer] USN scan unavailable for {driveGroup.Key}: {ex.Message}");
+                }
             }
 
-            ScanDirectoryRecursively(folder, scanned, currentDepth: 0, maxDepth: 2, maxFiles: 3000, now: now);
+            if (usnResults != null)
+            {
+                scanned.AddRange(usnResults);
+                continue;
+            }
+
+            // Fast zero-FileInfo fallback via FileSystemEnumerator
+            foreach (var folder in driveFolders)
+            {
+                if (scanned.Count >= DefaultMaxFiles)
+                    break;
+
+                ScanFolderFast(folder, scanned, DefaultMaxDepth, DefaultMaxFiles, now);
+            }
         }
 
         if (scanned.Count > 0)
         {
             await _fileRepository.UpsertBatchAsync(scanned);
+            await _fileRepository.DeleteOlderThanAsync(now);
             var updated = await _fileRepository.GetAllAsync();
             UpdateCache(updated);
         }
     }
 
-    private void ScanDirectoryRecursively(string dirPath, List<FileEntity> results, int currentDepth, int maxDepth, int maxFiles, long now)
+    private static bool IsNtfsDrive(string driveRoot)
     {
-        if (currentDepth > maxDepth || results.Count >= maxFiles)
-            return;
+        if (string.IsNullOrWhiteSpace(driveRoot) || driveRoot.Length < 2 || driveRoot[1] != ':')
+            return false;
 
         try
         {
-            var dirInfo = new DirectoryInfo(dirPath);
-            if ((dirInfo.Attributes & FileAttributes.Hidden) != 0 || (dirInfo.Attributes & FileAttributes.System) != 0)
+            var info = new DriveInfo(driveRoot);
+            return info.IsReady &&
+                   info.DriveType == DriveType.Fixed &&
+                   string.Equals(info.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ScanFolderFast(string folder, List<FileEntity> results, int maxDepth, int maxFiles, long now)
+    {
+        var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        try
+        {
+            var dirInfo = new DirectoryInfo(normalizedRoot);
+            if (!dirInfo.Exists)
                 return;
 
-            if (IgnoredDirectoryNames.Contains(dirInfo.Name))
-                return;
-
-            foreach (var file in dirInfo.EnumerateFiles())
+            results.Add(new FileEntity
             {
-                if ((file.Attributes & FileAttributes.Hidden) != 0 || (file.Attributes & FileAttributes.System) != 0)
-                    continue;
+                Id = Guid.NewGuid().ToString("N"),
+                Name = dirInfo.Name,
+                Path = dirInfo.FullName,
+                Extension = null,
+                SizeBytes = 0,
+                IsDirectory = true,
+                ModifiedTime = new DateTimeOffset(dirInfo.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
+                IndexedAt = now
+            });
+        }
+        catch
+        {
+            return;
+        }
 
-                results.Add(new FileEntity
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    Name = file.Name,
-                    Path = file.FullName,
-                    Extension = file.Extension,
-                    SizeBytes = file.Length,
-                    IsDirectory = false,
-                    ModifiedTime = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
-                    IndexedAt = now
-                });
+        if (results.Count >= maxFiles)
+            return;
 
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+            ReturnSpecialDirectories = false
+        };
+
+        try
+        {
+            var enumerator = new BoundedFileEnumerator(normalizedRoot, maxDepth, maxFiles - results.Count, now, options);
+            while (enumerator.MoveNext())
+            {
+                results.Add(enumerator.Current);
                 if (results.Count >= maxFiles)
-                    return;
-            }
-
-            if (currentDepth < maxDepth)
-            {
-                foreach (var subDir in dirInfo.EnumerateDirectories())
-                {
-                    if ((subDir.Attributes & FileAttributes.Hidden) != 0 || (subDir.Attributes & FileAttributes.System) != 0)
-                        continue;
-
-                    if (IgnoredDirectoryNames.Contains(subDir.Name))
-                        continue;
-
-                    results.Add(new FileEntity
-                    {
-                        Id = Guid.NewGuid().ToString("N"),
-                        Name = subDir.Name,
-                        Path = subDir.FullName,
-                        Extension = null,
-                        SizeBytes = 0,
-                        IsDirectory = true,
-                        ModifiedTime = new DateTimeOffset(subDir.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
-                        IndexedAt = now
-                    });
-
-                    if (results.Count >= maxFiles)
-                        return;
-
-                    ScanDirectoryRecursively(subDir.FullName, results, currentDepth + 1, maxDepth, maxFiles, now);
-                    if (results.Count >= maxFiles)
-                        return;
-                }
+                    break;
             }
         }
         catch
         {
-            // Ignore access denied / system protected paths
+            // Ignore access denied / transient directory errors
+        }
+    }
+
+    private sealed class BoundedFileEnumerator : FileSystemEnumerator<FileEntity>
+    {
+        private readonly string _root;
+        private readonly int _rootLength;
+        private readonly int _maxDepth;
+        private readonly int _maxItems;
+        private readonly long _indexedAt;
+        private int _emitted;
+
+        public BoundedFileEnumerator(string root, int maxDepth, int maxItems, long indexedAt, EnumerationOptions options)
+            : base(root, options)
+        {
+            _root = root;
+            _rootLength = root.Length;
+            _maxDepth = maxDepth;
+            _maxItems = maxItems;
+            _indexedAt = indexedAt;
+        }
+
+        private int GetRelativeDepth(ReadOnlySpan<char> directory)
+        {
+            if (directory.Length <= _rootLength)
+                return 0;
+
+            var rel = directory[_rootLength..];
+            int depth = 0;
+            for (int i = 0; i < rel.Length; i++)
+            {
+                if (rel[i] == Path.DirectorySeparatorChar || rel[i] == Path.AltDirectorySeparatorChar)
+                {
+                    depth++;
+                }
+            }
+            return depth;
+        }
+
+        protected override bool ShouldIncludeEntry(ref FileSystemEntry entry)
+        {
+            if (_emitted >= _maxItems)
+                return false;
+
+            if (entry.IsDirectory && IgnoredDirectoryNames.Contains(entry.FileName.ToString()))
+                return false;
+
+            if (!entry.IsDirectory && IsIgnoredFileName(entry.FileName))
+                return false;
+
+            return GetRelativeDepth(entry.Directory) <= _maxDepth;
+        }
+
+        protected override bool ShouldRecurseIntoEntry(ref FileSystemEntry entry)
+        {
+            if (_emitted >= _maxItems)
+                return false;
+
+            if (IgnoredDirectoryNames.Contains(entry.FileName.ToString()))
+                return false;
+
+            return GetRelativeDepth(entry.Directory) < _maxDepth;
+        }
+
+        protected override FileEntity TransformEntry(ref FileSystemEntry entry)
+        {
+            _emitted++;
+            var name = entry.FileName.ToString();
+            var fullPath = entry.ToFullPath();
+            var isDir = entry.IsDirectory;
+
+            return new FileEntity
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Name = name,
+                Path = fullPath,
+                Extension = isDir ? null : Path.GetExtension(name),
+                SizeBytes = isDir ? 0 : entry.Length,
+                IsDirectory = isDir,
+                ModifiedTime = entry.LastWriteTimeUtc.ToUnixTimeMilliseconds(),
+                IndexedAt = _indexedAt
+            };
+        }
+    }
+
+    public void StartWatching(IEnumerable<string>? folders = null)
+    {
+        if (_disposed)
+            return;
+
+        StopWatching();
+
+        var targets = folders ?? GetDefaultScanFolders();
+        lock (_lock)
+        {
+            foreach (var folder in targets)
+            {
+                if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+                    continue;
+
+                try
+                {
+                    var watcher = new FileSystemWatcher(folder)
+                    {
+                        IncludeSubdirectories = true,
+                        InternalBufferSize = 32 * 1024,
+                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
+                        EnableRaisingEvents = true
+                    };
+                    watcher.Created += OnWatcherCreated;
+                    watcher.Deleted += OnWatcherDeleted;
+                    watcher.Renamed += OnWatcherRenamed;
+                    watcher.Error += (_, args) =>
+                    {
+                        Debug.WriteLine($"[FileIndexer] FileSystemWatcher error on {folder}: {args.GetException()?.Message}");
+                    };
+                    _watchers.Add(watcher);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[FileIndexer] Failed to watch {folder}: {ex.Message}");
+                }
+            }
+        }
+    }
+
+    public void StopWatching()
+    {
+        lock (_lock)
+        {
+            for (int i = 0; i < _watchers.Count; i++)
+            {
+                var watcher = _watchers[i];
+                try
+                {
+                    watcher.EnableRaisingEvents = false;
+                    watcher.Dispose();
+                }
+                catch { }
+            }
+            _watchers.Clear();
+        }
+    }
+
+    private void OnWatcherCreated(object sender, FileSystemEventArgs e) => EnqueuePathChange(e.FullPath, isDelete: false);
+    private void OnWatcherDeleted(object sender, FileSystemEventArgs e) => EnqueuePathChange(e.FullPath, isDelete: true);
+
+    private void OnWatcherRenamed(object sender, RenamedEventArgs e)
+    {
+        EnqueuePathChange(e.OldFullPath, isDelete: true);
+        EnqueuePathChange(e.FullPath, isDelete: false);
+    }
+
+    private void EnqueuePathChange(string fullPath, bool isDelete)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(fullPath) || ShouldIgnoreWatcherPath(fullPath))
+            return;
+
+        _pendingChanges[fullPath] = isDelete;
+
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _watcherFlushTimer ??= new Timer(_ => _ = FlushPendingChangesAsync(), null, Timeout.Infinite, Timeout.Infinite);
+            _watcherFlushTimer.Change(WatcherDebounceMs, Timeout.Infinite);
+        }
+    }
+
+    private static bool ShouldIgnoreWatcherPath(string fullPath)
+    {
+        var fileName = Path.GetFileName(fullPath);
+        if (IsIgnoredFileName(fileName.AsSpan()))
+            return true;
+
+        var span = fullPath.AsSpan();
+        int start = 0;
+        while (start < span.Length)
+        {
+            var remaining = span[start..];
+            int sep = remaining.IndexOfAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var segment = sep < 0 ? remaining : remaining[..sep];
+            if (!segment.IsEmpty && IgnoredDirectoryNames.Contains(segment.ToString()))
+                return true;
+
+            if (sep < 0) break;
+            start += sep + 1;
+        }
+        return false;
+    }
+
+    private static bool IsIgnoredFileName(ReadOnlySpan<char> fileName)
+    {
+        if (fileName.IsEmpty)
+            return false;
+
+        if (fileName[0] == '~')
+            return true;
+
+        if (fileName.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("thumbs.db", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".part", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task FlushPendingChangesAsync()
+    {
+        if (_disposed || Interlocked.CompareExchange(ref _isFlushingChanges, 1, 0) != 0)
+            return;
+
+        try
+        {
+            if (_pendingChanges.IsEmpty)
+                return;
+
+            var batch = new List<KeyValuePair<string, bool>>(_pendingChanges.Count);
+            foreach (var key in _pendingChanges.Keys)
+            {
+                if (_pendingChanges.TryRemove(key, out bool isDelete))
+                {
+                    batch.Add(new KeyValuePair<string, bool>(key, isDelete));
+                }
+            }
+
+            if (batch.Count == 0)
+                return;
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var upserts = new List<FileEntity>();
+            var deletedPaths = new List<string>();
+
+            foreach (var (path, isDelete) in batch)
+            {
+                if (isDelete)
+                {
+                    deletedPaths.Add(path);
+                    continue;
+                }
+
+                try
+                {
+                    if (Directory.Exists(path))
+                    {
+                        var info = new DirectoryInfo(path);
+                        if ((info.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
+                            continue;
+
+                        upserts.Add(new FileEntity
+                        {
+                            Id = Guid.NewGuid().ToString("N"),
+                            Name = info.Name,
+                            Path = info.FullName,
+                            Extension = null,
+                            SizeBytes = 0,
+                            IsDirectory = true,
+                            ModifiedTime = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
+                            IndexedAt = now
+                        });
+                    }
+                    else if (File.Exists(path))
+                    {
+                        var info = new FileInfo(path);
+                        if ((info.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
+                            continue;
+
+                        upserts.Add(new FileEntity
+                        {
+                            Id = Guid.NewGuid().ToString("N"),
+                            Name = info.Name,
+                            Path = info.FullName,
+                            Extension = info.Extension,
+                            SizeBytes = info.Length,
+                            IsDirectory = false,
+                            ModifiedTime = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
+                            IndexedAt = now
+                        });
+                    }
+                }
+                catch
+                {
+                    // File vanished or locked between event and flush
+                }
+            }
+
+            var deletedIds = new List<string>();
+            lock (_lock)
+            {
+                bool changed = false;
+
+                if (deletedPaths.Count > 0)
+                {
+                    for (int i = _cachedFiles.Count - 1; i >= 0; i--)
+                    {
+                        var existing = _cachedFiles[i];
+                        bool remove = false;
+                        for (int d = 0; d < deletedPaths.Count; d++)
+                        {
+                            var delPath = deletedPaths[d];
+                            if (string.Equals(existing.Path, delPath, StringComparison.OrdinalIgnoreCase) ||
+                                (existing.Path.Length > delPath.Length &&
+                                 existing.Path.StartsWith(delPath, StringComparison.OrdinalIgnoreCase) &&
+                                 existing.Path[delPath.Length] == Path.DirectorySeparatorChar))
+                            {
+                                remove = true;
+                                break;
+                            }
+                        }
+
+                        if (remove)
+                        {
+                            deletedIds.Add(existing.Id);
+                            _cachedFiles.RemoveAt(i);
+                            changed = true;
+                        }
+                    }
+                }
+
+                if (upserts.Count > 0)
+                {
+                    var indexByPath = new Dictionary<string, int>(_cachedFiles.Count, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < _cachedFiles.Count; i++)
+                    {
+                        indexByPath[_cachedFiles[i].Path] = i;
+                    }
+
+                    foreach (var entity in upserts)
+                    {
+                        if (indexByPath.TryGetValue(entity.Path, out int existingIdx))
+                        {
+                            entity.Id = _cachedFiles[existingIdx].Id;
+                            _cachedFiles[existingIdx] = entity;
+                        }
+                        else
+                        {
+                            _cachedFiles.Add(entity);
+                            indexByPath[entity.Path] = _cachedFiles.Count - 1;
+                        }
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                {
+                    var snapshot = new CachedFileEntry[_cachedFiles.Count];
+                    for (int i = 0; i < _cachedFiles.Count; i++)
+                    {
+                        snapshot[i] = BuildCachedEntry(_cachedFiles[i]);
+                    }
+                    _cachedSnapshot = snapshot;
+                }
+            }
+
+            if (deletedIds.Count > 0)
+            {
+                await _fileRepository.DeleteBatchAsync(deletedIds);
+            }
+            if (upserts.Count > 0)
+            {
+                await _fileRepository.UpsertBatchAsync(upserts);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[FileIndexer] Watcher flush error: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isFlushingChanges, 0);
+            if (!_disposed && !_pendingChanges.IsEmpty)
+            {
+                lock (_lock)
+                {
+                    if (!_disposed)
+                    {
+                        _watcherFlushTimer?.Change(WatcherDebounceMs, Timeout.Infinite);
+                    }
+                }
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        StopWatching();
+        lock (_lock)
+        {
+            _watcherFlushTimer?.Dispose();
+            _watcherFlushTimer = null;
         }
     }
 
@@ -250,28 +716,28 @@ public class FileIndexer : ISearchProvider
         else if (rawQuery.StartsWith("pdf:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".pdf" };
+            filterExtensions = PdfExtensions;
             query = rawQuery["pdf:".Length..].Trim();
         }
         else if (rawQuery.StartsWith("doc:", StringComparison.OrdinalIgnoreCase) ||
                  rawQuery.StartsWith("docs:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".docx", ".doc", ".pdf", ".txt", ".md", ".rtf", ".odt" };
+            filterExtensions = DocExtensions;
             query = rawQuery[(rawQuery.IndexOf(':') + 1)..].Trim();
         }
         else if (rawQuery.StartsWith("sheet:", StringComparison.OrdinalIgnoreCase) ||
                  rawQuery.StartsWith("excel:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".xlsx", ".xls", ".csv", ".tsv" };
+            filterExtensions = SheetExtensions;
             query = rawQuery[(rawQuery.IndexOf(':') + 1)..].Trim();
         }
         else if (rawQuery.StartsWith("slide:", StringComparison.OrdinalIgnoreCase) ||
                  rawQuery.StartsWith("ppt:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".pptx", ".ppt" };
+            filterExtensions = SlideExtensions;
             query = rawQuery[(rawQuery.IndexOf(':') + 1)..].Trim();
         }
         else if (rawQuery.StartsWith("img:", StringComparison.OrdinalIgnoreCase) ||
@@ -279,20 +745,20 @@ public class FileIndexer : ISearchProvider
                  rawQuery.StartsWith("pic:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico" };
+            filterExtensions = ImageExtensions;
             query = rawQuery[(rawQuery.IndexOf(':') + 1)..].Trim();
         }
         else if (rawQuery.StartsWith("code:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".cs", ".py", ".js", ".ts", ".html", ".css", ".json", ".xml", ".sql", ".cpp", ".c", ".h" };
+            filterExtensions = CodeExtensions;
             query = rawQuery["code:".Length..].Trim();
         }
         else if (rawQuery.StartsWith("zip:", StringComparison.OrdinalIgnoreCase) ||
                  rawQuery.StartsWith("archive:", StringComparison.OrdinalIgnoreCase))
         {
             filterDirectoryOnly = false;
-            filterExtensions = new(StringComparer.OrdinalIgnoreCase) { ".zip", ".rar", ".7z", ".tar", ".gz" };
+            filterExtensions = ArchiveExtensions;
             query = rawQuery[(rawQuery.IndexOf(':') + 1)..].Trim();
         }
         else if (rawQuery.StartsWith("ext:", StringComparison.OrdinalIgnoreCase))
@@ -314,29 +780,29 @@ public class FileIndexer : ISearchProvider
             }
         }
 
+        var snapshot = _cachedSnapshot;
         if (string.IsNullOrWhiteSpace(query))
         {
-            // If user just typed prefix (e.g. "dir:" or "pdf:"), list all recent matching items
-            List<FileEntity> initialSnapshot;
-            lock (_lock)
+            // If user just typed prefix (e.g. "dir:" or "pdf:"), list all recent matching items lock-free
+            var prefixInitial = new List<QueryResult>(25);
+            for (int i = 0; i < snapshot.Length && prefixInitial.Count < 25; i++)
             {
-                initialSnapshot = [.. _cachedFiles];
+                var file = snapshot[i].File;
+                if ((filterDirectoryOnly == null || file.IsDirectory == filterDirectoryOnly.Value) &&
+                    (filterExtensions == null || filterExtensions.Contains(file.Extension ?? string.Empty)))
+                {
+                    prefixInitial.Add(CreateFileQueryResult(
+                        id: file.Id,
+                        name: file.Name,
+                        path: file.Path,
+                        extension: file.Extension,
+                        subText: file.IsDirectory ? $"{file.Path} • Folder" : $"{file.Path} • {FormatFileSize(file.SizeBytes)}",
+                        score: 50.0,
+                        isDir: file.IsDirectory,
+                        isSemanticMatch: false
+                    ));
+                }
             }
-
-            var prefixInitial = initialSnapshot
-                .Where(f => (filterDirectoryOnly == null || f.IsDirectory == filterDirectoryOnly.Value) &&
-                            (filterExtensions == null || filterExtensions.Contains(f.Extension ?? string.Empty)))
-                .Take(25)
-                .Select(file => CreateFileQueryResult(
-                    id: file.Id,
-                    name: file.Name,
-                    path: file.Path,
-                    extension: file.Extension,
-                    subText: file.IsDirectory ? $"{file.Path} • Folder" : $"{file.Path} • {FormatFileSize(file.SizeBytes)}",
-                    score: 50.0,
-                    isDir: file.IsDirectory,
-                    isSemanticMatch: false
-                ));
 
             return Task.FromResult<IEnumerable<QueryResult>>(prefixInitial);
         }
@@ -345,12 +811,9 @@ public class FileIndexer : ISearchProvider
         var semanticIntent = SemanticMatcher.AnalyzeQuery(query);
         bool hasSemantic = semanticIntent.HasSemanticIntent;
 
-        // 4. Fuzzy & Semantic Search in cached files and folders
-        var snapshot = _cachedSnapshot;
-        var results = new List<QueryResult>();
-        var unaccentQuery = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(query.AsSpan())
-            ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(query)
-            : query;
+        // 4. Fuzzy & Semantic Search in cached files and folders (keep only top 50 without full sort)
+        var topCandidates = new List<(CachedFileEntry Entry, double EffectiveScore, bool IsSemantic)>(MaxTopResults);
+        var preparedQuery = FuzzyMatcher.PrepareQuery(query);
 
         for (int i = 0; i < snapshot.Length; i++)
         {
@@ -365,35 +828,79 @@ public class FileIndexer : ISearchProvider
             if (filterExtensions != null && !filterExtensions.Contains(file.Extension ?? string.Empty))
                 continue;
 
-            var fuzzyScore = FuzzyMatcher.Score(file.Name, query, unaccentQuery, entry.UnaccentName);
-            var semanticScore = hasSemantic 
+            var fuzzyScore = FuzzyMatcher.Score(
+                file.Name,
+                in preparedQuery,
+                entry.UnaccentName,
+                entry.FuzzyNormalizedName,
+                entry.UnaccentFuzzyNormalizedName);
+            var semanticScore = hasSemantic
                 ? SemanticMatcher.EvaluateFileSemanticScore(file.Name, file.Extension, file.Path, semanticIntent, entry.NormalizedName)
                 : 0.0;
             var combinedScore = fuzzyScore + semanticScore;
 
             if (combinedScore >= 35.0 || semanticScore >= 35.0)
             {
-                var isDir = file.IsDirectory;
+                var effectiveScore = file.IsDirectory ? combinedScore + 2.0 : combinedScore;
                 var isSemantic = semanticScore >= 25.0;
-                var semanticBadge = isSemantic ? " [🎯 AI Semantic]" : "";
-                var subText = isDir ? $"{file.Path} • Folder{semanticBadge}" : $"{file.Path} • {FormatFileSize(file.SizeBytes)}{semanticBadge}";
-
-                var result = CreateFileQueryResult(
-                    id: file.Id,
-                    name: file.Name,
-                    path: file.Path,
-                    extension: file.Extension,
-                    subText: subText,
-                    score: isDir ? combinedScore + 2.0 : combinedScore,
-                    isDir: isDir,
-                    isSemanticMatch: isSemantic
-                );
-
-                results.Add(result);
+                InsertTopCandidate(topCandidates, (entry, effectiveScore, isSemantic), MaxTopResults);
             }
         }
 
+        var results = new List<QueryResult>(topCandidates.Count);
+        foreach (var (entry, effectiveScore, isSemantic) in topCandidates)
+        {
+            var file = entry.File;
+            var isDir = file.IsDirectory;
+            var semanticBadge = isSemantic ? " [🎯 AI Semantic]" : "";
+            var subText = isDir ? $"{file.Path} • Folder{semanticBadge}" : $"{file.Path} • {FormatFileSize(file.SizeBytes)}{semanticBadge}";
+
+            results.Add(CreateFileQueryResult(
+                id: file.Id,
+                name: file.Name,
+                path: file.Path,
+                extension: file.Extension,
+                subText: subText,
+                score: effectiveScore,
+                isDir: isDir,
+                isSemanticMatch: isSemantic
+            ));
+        }
+
         return Task.FromResult<IEnumerable<QueryResult>>(results);
+    }
+
+    private static void InsertTopCandidate(
+        List<(CachedFileEntry Entry, double EffectiveScore, bool IsSemantic)> top,
+        (CachedFileEntry Entry, double EffectiveScore, bool IsSemantic) candidate,
+        int limit)
+    {
+        if (top.Count == limit && CompareCandidate(candidate, top[^1]) >= 0)
+            return;
+
+        int insertAt = top.Count;
+        while (insertAt > 0 && CompareCandidate(candidate, top[insertAt - 1]) < 0)
+        {
+            insertAt--;
+        }
+
+        if (top.Count < limit)
+        {
+            top.Insert(insertAt, candidate);
+        }
+        else
+        {
+            top.RemoveAt(limit - 1);
+            top.Insert(insertAt, candidate);
+        }
+    }
+
+    private static int CompareCandidate(
+        (CachedFileEntry Entry, double EffectiveScore, bool IsSemantic) a,
+        (CachedFileEntry Entry, double EffectiveScore, bool IsSemantic) b)
+    {
+        int scoreCmp = b.EffectiveScore.CompareTo(a.EffectiveScore);
+        return scoreCmp != 0 ? scoreCmp : a.Entry.File.Name.Length.CompareTo(b.Entry.File.Name.Length);
     }
 
     private static bool IsDirectPathQuery(string query)

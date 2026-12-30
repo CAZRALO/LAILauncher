@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Launcher.AI;
 
-public class OllamaProvider : IAIProvider
+public class OllamaProvider : IAIProvider, IDisposable
 {
     private readonly HttpClient _httpClient;
     private string _endpoint;
@@ -144,5 +144,11 @@ public class OllamaProvider : IAIProvider
                 break;
             }
         }
+    }
+
+    public void Dispose()
+    {
+        _httpClient.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

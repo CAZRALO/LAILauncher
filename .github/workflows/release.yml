@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag to publish'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.0.1'
 
 permissions:
   contents: write
@@ -62,11 +62,11 @@ jobs:
           ## LAILauncher $tag
 
           ### Highlights
-          - Minimalized MainWindow UI for focused, clutter-free searching
-          - Inline streaming CMD (`>`) and PowerShell (`>>`) command execution inside the launcher window
-          - Multi-theme Liquid Glass & Windows / Linux chrome styles with bilingual VI / EN localization
-          - Local Ollama AI assistant, ONNX-based semantic search, and Windows quick system controls
-          - Verified with 212 passing unit tests
+          - Zero-allocation span-based `FuzzyMatcher` hot-path with SIMD ASCII checks (`Ascii.IsValid`) and precomputed target normalization
+          - Upgraded `FileIndexer` with elevated NTFS USN Journal (`FSCTL_ENUM_USN_DATA`) fast scan, `FileSystemEnumerator` fallback, and debounced `FileSystemWatcher`
+          - Startup & memory optimizations: `PublishReadyToRun` (win-x64), `TieredPGO`, lazy `IntentClassifier`, idle working-set trim, and `ProcessesListBox` virtualization recycling
+          - Additional performance & stability fixes across SQLite batching, query routing, caching, and UI handlers
+          - Verified with 248 passing Release unit tests (1 pre-existing local-app check skipped on CI)
           "@
 
           gh release view "$tag" *> $null

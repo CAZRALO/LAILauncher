@@ -201,25 +201,42 @@ public class QueryPipeline
             }
         }
 
-        // 4. Query all registered providers concurrently using pre-sorted array
+        // 4. Query target provider directly for unambiguous explicit prefixes, otherwise fan out concurrently
         if (active.Length > 0)
         {
-            bool isSysQuery = trimmed.StartsWith("sys ", StringComparison.OrdinalIgnoreCase) ||
-                              trimmed.StartsWith("win ", StringComparison.OrdinalIgnoreCase);
-            var tasks = new Task<IEnumerable<QueryResult>>[active.Length];
-            for (int i = 0; i < active.Length; i++)
-            {
-                int timeout = (isSysQuery && active[i].ProviderId == "system_commands") ? 1200 : 300;
-                tasks[i] = QueryProviderSafeAsync(active[i], rawQuery, cancellationToken, timeout);
-            }
+            var targetProviderId = ResolveTargetProviderId(trimmed);
+            ISearchProvider? fastTarget = targetProviderId != null
+                ? active.FirstOrDefault(p => p.ProviderId == targetProviderId)
+                : null;
 
-            var providerResults = await Task.WhenAll(tasks);
-            for (int i = 0; i < providerResults.Length; i++)
+            if (fastTarget != null)
             {
-                var list = providerResults[i];
-                if (list != null)
+                int timeout = targetProviderId == "system_commands" ? 1200 : 300;
+                var fastResults = await QueryProviderSafeAsync(fastTarget, rawQuery, cancellationToken, timeout);
+                if (fastResults != null)
                 {
-                    results.AddRange(list);
+                    results.AddRange(fastResults);
+                }
+            }
+            else
+            {
+                bool isSysQuery = trimmed.StartsWith("sys ", StringComparison.OrdinalIgnoreCase) ||
+                                  trimmed.StartsWith("win ", StringComparison.OrdinalIgnoreCase);
+                var tasks = new Task<IEnumerable<QueryResult>>[active.Length];
+                for (int i = 0; i < active.Length; i++)
+                {
+                    int timeout = (isSysQuery && active[i].ProviderId == "system_commands") ? 1200 : 300;
+                    tasks[i] = QueryProviderSafeAsync(active[i], rawQuery, cancellationToken, timeout);
+                }
+
+                var providerResults = await Task.WhenAll(tasks);
+                for (int i = 0; i < providerResults.Length; i++)
+                {
+                    var list = providerResults[i];
+                    if (list != null)
+                    {
+                        results.AddRange(list);
+                    }
                 }
             }
         }
@@ -250,6 +267,64 @@ public class QueryPipeline
 
         // 5. Rank results
         return await _rankingEngine.RankAsync(context.RawQuery, results);
+    }
+
+    private static readonly string[] WebSearchPrefixes =
+    [
+        "g ", "yt ", "youtube ", "gh ", "github ", "wiki ", "wikipedia ",
+        "ddg ", "duck ", "bing ", "so ", "stackoverflow ",
+        "trans ", "translate ", "maps ", "nuget ", "npm ", "pip ", "pypi ", "rd ", "reddit "
+    ];
+
+    private static string? ResolveTargetProviderId(string trimmed)
+    {
+        if (trimmed.Equals("sys", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("sys ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("win", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("win ", StringComparison.OrdinalIgnoreCase))
+        {
+            return "system_commands";
+        }
+
+        if (trimmed.Equals("set", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("set ", StringComparison.OrdinalIgnoreCase))
+        {
+            return "windows_settings";
+        }
+
+        if (trimmed.Equals("kill", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("kill ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("proc", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("proc ", StringComparison.OrdinalIgnoreCase))
+        {
+            return "process_killer";
+        }
+
+        if (trimmed.Equals("b", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("b ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("bm", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("bm ", StringComparison.OrdinalIgnoreCase))
+        {
+            return "browser_bookmarks";
+        }
+
+        if (trimmed.Equals("ai", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("ai:", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("ai ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("ai:", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ai_assistant";
+        }
+
+        for (int i = 0; i < WebSearchPrefixes.Length; i++)
+        {
+            if (trimmed.StartsWith(WebSearchPrefixes[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return "web_search";
+            }
+        }
+
+        return null;
     }
 
     private static async Task<IEnumerable<QueryResult>> QueryProviderSafeAsync(ISearchProvider provider, string rawQuery, CancellationToken cancellationToken, int timeoutMs = 300)

@@ -14,7 +14,12 @@ public class BookmarksPlugin : ISearchProvider
     public string? ActionKeyword => "b";
     public bool SupportsGlobalSearch => true;
 
-    public record BookmarkItem(string Title, string Url, string BrowserName);
+    public record BookmarkItem(string Title, string Url, string BrowserName)
+    {
+        public string UnaccentTitle { get; init; } = VietnameseTextHelper.HasNonAscii(Title.AsSpan())
+            ? VietnameseTextHelper.RemoveDiacritics(Title)
+            : Title;
+    }
 
     private readonly List<BookmarkItem> _cachedBookmarks = [];
     private volatile BookmarkItem[] _cachedSnapshot = [];
@@ -58,6 +63,7 @@ public class BookmarksPlugin : ISearchProvider
 
         var results = new List<QueryResult>();
         var snapshot = _cachedSnapshot;
+        var preparedQuery = FuzzyMatcher.PrepareQuery(query);
 
         foreach (var bm in snapshot)
         {
@@ -71,8 +77,8 @@ public class BookmarksPlugin : ISearchProvider
                 continue;
             }
 
-            var titleScore = FuzzyMatcher.Score(bm.Title, query);
-            var urlScore = FuzzyMatcher.Score(bm.Url, query);
+            var titleScore = FuzzyMatcher.Score(bm.Title, in preparedQuery, bm.UnaccentTitle);
+            var urlScore = FuzzyMatcher.Score(bm.Url, in preparedQuery, bm.Url);
             var matchScore = Math.Max(titleScore, urlScore * 0.8);
 
             if (matchScore >= 40.0)

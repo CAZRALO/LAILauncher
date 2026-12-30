@@ -94,6 +94,7 @@ public sealed class TrayIconService : IDisposable
     private bool _isAdded;
     private bool _isVisible;
     private bool _disposed;
+    private string _currentHotkeyText = "Alt + Space";
 
     public TrayIconService(
         Action onToggleLauncher,
@@ -153,9 +154,21 @@ public sealed class TrayIconService : IDisposable
 
     private void OnLanguageChanged(string _) => UpdateMenuLocalization();
 
+    public void UpdateHotkeyDisplay(string hotkeyText)
+    {
+        if (!string.IsNullOrWhiteSpace(hotkeyText))
+        {
+            _currentHotkeyText = hotkeyText.Trim();
+            UpdateMenuLocalization();
+        }
+    }
+
     public void UpdateMenuLocalization()
     {
-        _openItem.Header = LocalizationService.Get("Str_Tray_Open", "Mở LAILauncher (Alt+Space)");
+        bool isEn = LocalizationService.CurrentLanguage == LocalizationService.English;
+        _openItem.Header = isEn
+            ? $"Open LAILauncher ({_currentHotkeyText})"
+            : $"Mở LAILauncher ({_currentHotkeyText})";
         _settingsItem.Header = LocalizationService.Get("Str_Tray_Settings", "Cài đặt hệ thống");
         _processesItem.Header = LocalizationService.Get("Str_Tray_Processes", "Trình chạy ngầm");
         _langItem.Header = LocalizationService.Get("Str_Tray_SwitchLang", "Switch to English / Đổi ngôn ngữ");

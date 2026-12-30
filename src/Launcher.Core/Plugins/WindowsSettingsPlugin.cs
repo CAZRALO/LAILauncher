@@ -76,6 +76,11 @@ public class WindowsSettingsPlugin : ISearchProvider
         }
 
         var results = new List<QueryResult>();
+        var unaccentQuery = string.IsNullOrEmpty(query)
+            ? string.Empty
+            : (Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(query.AsSpan())
+                ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(query)
+                : query);
 
         foreach (var setting in _settings)
         {
@@ -88,20 +93,15 @@ public class WindowsSettingsPlugin : ISearchProvider
                 continue;
             }
 
-            var titleScore = FuzzyMatcher.Score(setting.Title, query);
+            var titleScore = FuzzyMatcher.Score(setting.Title, query, unaccentQuery);
             var bestKwScore = 0.0;
             foreach (var kw in setting.Keywords)
             {
-                var s = FuzzyMatcher.Score(kw, query);
+                var s = FuzzyMatcher.Score(kw, query, unaccentQuery);
                 if (s > bestKwScore) bestKwScore = s;
             }
 
             var matchScore = Math.Max(titleScore, bestKwScore);
-            if (isExplicitKeyword)
-            {
-                matchScore = Math.Max(matchScore, 45.0);
-            }
-
             if (matchScore >= 35.0)
             {
                 var finalScore = isExplicitKeyword ? matchScore + 130.0 : matchScore + 20.0;

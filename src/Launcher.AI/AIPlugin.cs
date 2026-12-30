@@ -5,8 +5,11 @@ namespace Launcher.AI;
 
 public class AIPlugin : ISearchProvider
 {
+    private static readonly Regex AiPrefixPattern = new(@"^(ai:\s*|\?\s*|hỏi ai\s*|ai\s+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DocPrefixPattern = new(@"^(doc:|doc\s+|file:|file\s+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly IAIProvider _aiProvider;
-    private readonly IntentClassifier _intentClassifier;
+    private readonly Lazy<IntentClassifier> _intentClassifier;
 
     public string ProviderId => "ai_assistant";
     public string DisplayName => "Local AI Assistant";
@@ -17,11 +20,18 @@ public class AIPlugin : ISearchProvider
     // Action callback to trigger UI window opening from MainWindow
     public Action<string, string>? OnRequestOpenAiWindow { get; set; }
 
+    public bool EnableIntentClassifier { get; set; } = true;
+
     // Clipboard and Notification delegates supplied by UI layer
     public Func<string?>? GetClipboardText { get; set; }
     public Action<string>? ShowNotice { get; set; }
 
     public AIPlugin(IAIProvider aiProvider, IntentClassifier intentClassifier)
+        : this(aiProvider, new Lazy<IntentClassifier>(() => intentClassifier))
+    {
+    }
+
+    public AIPlugin(IAIProvider aiProvider, Lazy<IntentClassifier> intentClassifier)
     {
         _aiProvider = aiProvider;
         _intentClassifier = intentClassifier;
@@ -46,10 +56,10 @@ public class AIPlugin : ISearchProvider
                            trimmed.StartsWith("? ", StringComparison.OrdinalIgnoreCase) ||
                            trimmed.StartsWith("hỏi ai ", StringComparison.OrdinalIgnoreCase);
 
-        // 2. If not explicitly prefixed, test using ONNX IntentClassifier
-        if (!isAiExplicit)
+        // 2. If not explicitly prefixed, test using ONNX IntentClassifier when enabled
+        if (!isAiExplicit && EnableIntentClassifier)
         {
-            var intentResult = _intentClassifier.Predict(trimmed);
+            var intentResult = _intentClassifier.Value.Predict(trimmed);
             if (intentResult.Intent == IntentType.AI && intentResult.Confidence >= 0.85f)
             {
                 isAiExplicit = true;
@@ -176,7 +186,7 @@ public class AIPlugin : ISearchProvider
         }
 
         // Clean query to get prompt or specific command
-        var cleanPrompt = Regex.Replace(trimmed, @"^(ai:\s*|\?\s*|hỏi ai\s*|ai\s+)", "", RegexOptions.IgnoreCase).Trim();
+        var cleanPrompt = AiPrefixPattern.Replace(trimmed, "").Trim();
 
         // Check for clipboard sub-commands
         if (cleanPrompt.Equals("summarize", StringComparison.OrdinalIgnoreCase) ||
@@ -260,7 +270,7 @@ public class AIPlugin : ISearchProvider
             cleanPrompt.Equals("doc", StringComparison.OrdinalIgnoreCase) ||
             cleanPrompt.Equals("file", StringComparison.OrdinalIgnoreCase))
         {
-            var docQuery = Regex.Replace(cleanPrompt, @"^(doc:|doc\s+|file:|file\s+)", "", RegexOptions.IgnoreCase).Trim();
+            var docQuery = DocPrefixPattern.Replace(cleanPrompt, "").Trim();
             results.Add(new QueryResult
             {
                 Id = "ai_doc_rag_action",

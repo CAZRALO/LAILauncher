@@ -146,11 +146,11 @@
                               Opacity="{DynamicResource ShadowOpacity}"/>
         </Border.Effect>
 
-        <Grid>
+        <Grid x:Name="AmbientRootGrid">
             <Grid.Triggers>
                 <EventTrigger RoutedEvent="FrameworkElement.Loaded">
-                    <BeginStoryboard>
-                        <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                    <BeginStoryboard x:Name="AmbientOrbsBeginStoryboard">
+                        <Storyboard x:Name="AmbientOrbsStoryboard" RepeatBehavior="Forever" AutoReverse="True">
                             <DoubleAnimation Storyboard.TargetName="OrbPrimaryTrans" Storyboard.TargetProperty="X" From="0" To="35" Duration="0:0:9">
                                 <DoubleAnimation.EasingFunction><SineEase EasingMode="EaseInOut"/></DoubleAnimation.EasingFunction>
                             </DoubleAnimation>

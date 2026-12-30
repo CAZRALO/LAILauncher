@@ -15,9 +15,13 @@ public class ProcessKillerPlugin : ISearchProvider
     private record ProcessInfoItem(
         int Id,
         string ProcessName,
-        long WorkingSet64,
-        string? MainModulePath
+        long WorkingSet64
     );
+
+    private static readonly object _cacheLock = new();
+    private static List<ProcessInfoItem> _cachedProcesses = [];
+    private static DateTime _lastProcessFetchUtc = DateTime.MinValue;
+    private static readonly TimeSpan ProcessCacheTtl = TimeSpan.FromMilliseconds(1500);
 
     private static readonly string[] Prefixes = [
         "trinh chay ngam ", "chay ngam ", "tien trinh ", "tat ung dung ", "dong ung dung ",
@@ -69,43 +73,67 @@ public class ProcessKillerPlugin : ISearchProvider
         }
 
         var processItems = GetRunningProcesses();
-        var results = new List<QueryResult>();
+        var candidates = new List<(ProcessInfoItem Proc, double Score)>();
+        var unaccentQuery = string.IsNullOrEmpty(query)
+            ? string.Empty
+            : (Utilities.VietnameseTextHelper.HasNonAscii(query.AsSpan())
+                ? Utilities.VietnameseTextHelper.RemoveDiacritics(query)
+                : query);
 
         foreach (var p in processItems)
         {
             if (context.CancellationToken.IsCancellationRequested)
                 break;
 
-            var memMb = p.WorkingSet64 / (1024.0 * 1024.0);
-            var memText = memMb >= 1024.0 ? $"{memMb / 1024.0:F2} GB" : $"{memMb:F1} MB";
-
             if (string.IsNullOrEmpty(query))
             {
-                results.Add(CreateResult(p, memText, 100.0));
+                candidates.Add((p, 100.0));
                 continue;
             }
 
-            var nameScore = FuzzyMatcher.Score(p.ProcessName, query);
-            var pidScore = p.Id.ToString().Contains(query) ? 80.0 : 0.0;
+            var nameScore = FuzzyMatcher.Score(p.ProcessName, query, unaccentQuery, p.ProcessName);
+            var pidScore = p.Id.ToString().Contains(query, StringComparison.Ordinal) ? 80.0 : 0.0;
             var matchScore = Math.Max(nameScore, pidScore);
 
             if (matchScore >= 35.0)
             {
-                results.Add(CreateResult(p, memText, matchScore + 100.0));
+                candidates.Add((p, matchScore + 100.0));
             }
         }
 
-        // Order by Score then by RAM usage descending
-        var sorted = results
-            .OrderByDescending(r => r.Score)
-            .ThenByDescending(r => r.Metadata.TryGetValue("RAM_Bytes", out var b) && long.TryParse(b, out var bytes) ? bytes : 0)
-            .Take(30);
+        // Sort and take top 30 BEFORE resolving MainModule path (avoids ~100 AccessDenied exceptions per keystroke)
+        var topCandidates = candidates
+            .OrderByDescending(c => c.Score)
+            .ThenByDescending(c => c.Proc.WorkingSet64)
+            .Take(30)
+            .ToList();
 
-        return Task.FromResult<IEnumerable<QueryResult>>(sorted);
+        var results = new List<QueryResult>(topCandidates.Count);
+        foreach (var (p, score) in topCandidates)
+        {
+            if (context.CancellationToken.IsCancellationRequested)
+                break;
+
+            var memMb = p.WorkingSet64 / (1024.0 * 1024.0);
+            var memText = memMb >= 1024.0 ? $"{memMb / 1024.0:F2} GB" : $"{memMb:F1} MB";
+            var isCritical = IsCriticalProcess(p.Id, p.ProcessName);
+            var modulePath = isCritical ? null : TryGetMainModulePath(p.Id);
+            results.Add(CreateResult(p, memText, score, modulePath, isCritical));
+        }
+
+        return Task.FromResult<IEnumerable<QueryResult>>(results);
     }
 
     private static List<ProcessInfoItem> GetRunningProcesses()
     {
+        lock (_cacheLock)
+        {
+            if (_cachedProcesses.Count > 0 && DateTime.UtcNow - _lastProcessFetchUtc < ProcessCacheTtl)
+            {
+                return _cachedProcesses;
+            }
+        }
+
         var list = new List<ProcessInfoItem>();
         try
         {
@@ -114,17 +142,7 @@ public class ProcessKillerPlugin : ISearchProvider
             {
                 try
                 {
-                    string? modulePath = null;
-                    try
-                    {
-                        modulePath = p.MainModule?.FileName;
-                    }
-                    catch
-                    {
-                        // Access denied on system processes is expected
-                    }
-
-                    list.Add(new ProcessInfoItem(p.Id, p.ProcessName, p.WorkingSet64, modulePath));
+                    list.Add(new ProcessInfoItem(p.Id, p.ProcessName, p.WorkingSet64));
                 }
                 catch
                 {
@@ -141,7 +159,34 @@ public class ProcessKillerPlugin : ISearchProvider
             Debug.WriteLine($"[ProcessKillerPlugin] Failed to enumerate processes: {ex.Message}");
         }
 
+        lock (_cacheLock)
+        {
+            _cachedProcesses = list;
+            _lastProcessFetchUtc = DateTime.UtcNow;
+        }
+
         return list;
+    }
+
+    private static void InvalidateProcessCache()
+    {
+        lock (_cacheLock)
+        {
+            _lastProcessFetchUtc = DateTime.MinValue;
+        }
+    }
+
+    private static string? TryGetMainModulePath(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return proc.MainModule?.FileName;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static readonly HashSet<string> CriticalSystemProcesses = new(StringComparer.OrdinalIgnoreCase)
@@ -157,10 +202,9 @@ public class ProcessKillerPlugin : ISearchProvider
         return CriticalSystemProcesses.Contains(processName);
     }
 
-    private static QueryResult CreateResult(ProcessInfoItem p, string memText, double score)
+    private static QueryResult CreateResult(ProcessInfoItem p, string memText, double score, string? modulePath, bool isCritical)
     {
-        var isCritical = IsCriticalProcess(p.Id, p.ProcessName);
-        var subtitle = $"PID: {p.Id} • RAM: {memText}" + (!string.IsNullOrEmpty(p.MainModulePath) ? $" • {p.MainModulePath}" : "") + (isCritical ? " • [Hệ thống]" : "");
+        var subtitle = $"PID: {p.Id} • RAM: {memText}" + (!string.IsNullOrEmpty(modulePath) ? $" • {modulePath}" : "") + (isCritical ? " • [Hệ thống]" : "");
         return new QueryResult
         {
             Id = $"proc_{p.Id}_{p.ProcessName}",
@@ -198,6 +242,7 @@ public class ProcessKillerPlugin : ISearchProvider
                         {
                             using var target = Process.GetProcessById(p.Id);
                             target.Kill(entireProcessTree: true);
+                            InvalidateProcessCache();
                         }
                         catch (Exception ex)
                         {
@@ -229,6 +274,7 @@ public class ProcessKillerPlugin : ISearchProvider
                                 Verb = "runas",
                                 UseShellExecute = true
                             });
+                            InvalidateProcessCache();
                         }
                         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
                         {

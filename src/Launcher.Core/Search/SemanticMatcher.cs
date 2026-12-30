@@ -176,6 +176,7 @@ public static class SemanticMatcher
             HasSemanticIntent = matchedCategories.Count > 0,
             Categories = matchedCategories,
             TargetExtensions = [.. targetExtensions],
+            TargetExtensionSet = targetExtensions,
             SuggestedActions = suggestedActions.Distinct().ToList(),
             ConfidenceScore = Math.Min(95.0, maxScore)
         };
@@ -196,10 +197,17 @@ public static class SemanticMatcher
 
         double bonus = 0.0;
 
-        // 1. Extension match bonus (Fast-path without string normalization)
-        if (!string.IsNullOrEmpty(extension) && semanticIntent.TargetExtensions.Contains(extension))
+        // 1. Extension match bonus (Fast-path without string normalization; case-insensitive)
+        if (!string.IsNullOrEmpty(extension))
         {
-            bonus += 25.0;
+            bool extMatched = semanticIntent.TargetExtensionSet.Count > 0
+                ? semanticIntent.TargetExtensionSet.Contains(extension)
+                : semanticIntent.TargetExtensions.Any(e => e.Equals(extension, StringComparison.OrdinalIgnoreCase));
+
+            if (extMatched)
+            {
+                bonus += 25.0;
+            }
         }
 
         if (semanticIntent.Categories.Count == 0)
@@ -248,6 +256,7 @@ public class SemanticAnalysisResult
     public bool HasSemanticIntent { get; set; }
     public List<string> Categories { get; set; } = [];
     public List<string> TargetExtensions { get; set; } = [];
+    internal HashSet<string> TargetExtensionSet { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> SuggestedActions { get; set; } = [];
     public double ConfidenceScore { get; set; }
 }

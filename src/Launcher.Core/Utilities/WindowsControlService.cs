@@ -399,8 +399,9 @@ public static class WindowsControlService
                 return (-1, string.Empty);
             }
 
-            var stdout = stdoutTask.GetAwaiter().GetResult();
-            var stderr = stderrTask.GetAwaiter().GetResult();
+            Task.WhenAll(stdoutTask, stderrTask).Wait(500);
+            var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+            var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
             return (proc.ExitCode, string.IsNullOrWhiteSpace(stdout) ? stderr : stdout);
         }
         catch (Exception ex)
@@ -519,10 +520,12 @@ public static class WindowsControlService
 
     private static IAudioEndpointVolume? GetAudioEndpointVolume()
     {
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDevice? device = null;
         try
         {
-            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-            int hr = enumerator.GetDefaultAudioEndpoint(0 /* eRender */, 1 /* eMultimedia */, out var device);
+            enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+            int hr = enumerator.GetDefaultAudioEndpoint(0 /* eRender */, 1 /* eMultimedia */, out device);
             if (hr == 0 && device != null)
             {
                 var iid = typeof(IAudioEndpointVolume).GUID;
@@ -534,6 +537,17 @@ public static class WindowsControlService
             }
         }
         catch { }
+        finally
+        {
+            if (device != null)
+            {
+                try { Marshal.ReleaseComObject(device); } catch { }
+            }
+            if (enumerator != null)
+            {
+                try { Marshal.ReleaseComObject(enumerator); } catch { }
+            }
+        }
         return null;
     }
 
@@ -709,14 +723,18 @@ public static class WindowsControlService
         try
         {
             using var searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
-            foreach (ManagementObject obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (ManagementObject obj in results)
             {
-                if (obj["CurrentBrightness"] is byte b) return b;
-                if (obj["CurrentBrightness"] is int i) return i;
+                using (obj)
+                {
+                    if (obj["CurrentBrightness"] is byte b) return b;
+                    if (obj["CurrentBrightness"] is int i) return i;
+                }
             }
         }
         catch { }
-        return 70; // Fallback estimate
+        return -1;
     }
 
     public static bool SetBrightness(int brightnessPercent)
@@ -725,10 +743,14 @@ public static class WindowsControlService
         try
         {
             using var searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT * FROM WmiMonitorBrightnessMethods");
-            foreach (ManagementObject obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (ManagementObject obj in results)
             {
-                obj.InvokeMethod("WmiSetBrightness", [1, (byte)brightnessPercent]);
-                return true;
+                using (obj)
+                {
+                    obj.InvokeMethod("WmiSetBrightness", [1, (byte)brightnessPercent]);
+                    return true;
+                }
             }
         }
         catch { }
@@ -741,12 +763,14 @@ public static class WindowsControlService
     public static void BrightnessUp(int percent = 10)
     {
         int cur = GetBrightness();
+        if (cur < 0) return;
         SetBrightness(cur + percent);
     }
 
     public static void BrightnessDown(int percent = 10)
     {
         int cur = GetBrightness();
+        if (cur < 0) return;
         SetBrightness(cur - percent);
     }
 
@@ -1330,6 +1354,9 @@ if ($changed) {{ 'OK' }} else {{ 'FAIL' }}
         _ => "Protected"
     };
 
+    private static string SanitizeNetshArg(string value) =>
+        value.Replace("\r", "").Replace("\n", "").Replace("\"", "");
+
     public static (bool Success, string Message) ConnectToWifiNetwork(string ssid, string? password = null, string? profileName = null)
     {
         if (string.IsNullOrWhiteSpace(ssid))
@@ -1337,12 +1364,13 @@ if ($changed) {{ 'OK' }} else {{ 'FAIL' }}
             return (false, "Tên mạng Wi-Fi không hợp lệ.");
         }
 
-        string targetProfile = !string.IsNullOrWhiteSpace(profileName) ? profileName : ssid;
+        string safeSsid = SanitizeNetshArg(ssid);
+        string targetProfile = SanitizeNetshArg(!string.IsNullOrWhiteSpace(profileName) ? profileName : ssid);
 
         // If no password supplied and a profile exists (or open network without existing profile)
         if (string.IsNullOrEmpty(password) && !string.IsNullOrWhiteSpace(profileName))
         {
-            var (exit, output) = RunProcessCaptureOutput("netsh.exe", $"wlan connect name=\"{targetProfile}\" ssid=\"{ssid}\"", 6000);
+            var (exit, output) = RunProcessCaptureOutput("netsh.exe", $"wlan connect name=\"{targetProfile}\" ssid=\"{safeSsid}\"", 6000);
             if (exit == 0)
             {
                 return (true, $"📶 Đang kết nối tới Wi-Fi \"{ssid}\"...");
@@ -1387,7 +1415,7 @@ if ($changed) {{ 'OK' }} else {{ 'FAIL' }}
                 return (false, $"Lỗi lưu cấu hình Wi-Fi \"{ssid}\": {addOut}");
             }
 
-            var (connExit, connOut) = RunProcessCaptureOutput("netsh.exe", $"wlan connect name=\"{ssid}\" ssid=\"{ssid}\"", 6000);
+            var (connExit, connOut) = RunProcessCaptureOutput("netsh.exe", $"wlan connect name=\"{safeSsid}\" ssid=\"{safeSsid}\"", 6000);
             if (connExit == 0)
             {
                 return (true, $"📶 Đang kết nối tới Wi-Fi \"{ssid}\"...");

@@ -11,6 +11,8 @@ public class ActionRunner
     private readonly ISearchHistoryRepository? _historyRepository;
     private readonly IAppRepository? _appRepository;
 
+    public event Action<string>? AppLaunched;
+
     public ActionRunner(ISearchHistoryRepository? historyRepository = null, IAppRepository? appRepository = null)
     {
         _historyRepository = historyRepository;
@@ -36,16 +38,21 @@ public class ActionRunner
             }
         }
 
-        if (result.Type == ResultType.App && _appRepository != null)
+        if (result.Type == ResultType.App)
         {
-            try
+            if (_appRepository != null)
             {
-                await _appRepository.IncrementLaunchCountAsync(result.Id);
+                try
+                {
+                    await _appRepository.IncrementLaunchCountAsync(result.Id);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[ActionRunner] Failed to increment app launch count: {ex.Message}");
+                }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[ActionRunner] Failed to increment app launch count: {ex.Message}");
-            }
+
+            AppLaunched?.Invoke(result.Id);
         }
 
         // Execute action

@@ -7,12 +7,18 @@ namespace Launcher.AI;
 
 public class IntentClassifier : IDisposable
 {
+    private static readonly Regex CalcCharsPattern = new(@"^[\d\s\+\-\*\/\^\%\(\)\.\,]+$", RegexOptions.Compiled);
+    private static readonly Regex DomainPattern = new(@"^[a-zA-Z0-9\-]+\.(com|org|net|vn|io|dev|ai|app)($|\/)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex AiPrefixPattern = new(@"^(ai:\s*|\?\s*|hỏi ai\s*|hỏi\s*|ask ai\s*|ai\s+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex TokenPattern = new(@"\b\w+\b|[><=?:/\-]+", RegexOptions.Compiled);
+
     private readonly InferenceSession? _session;
     private readonly Dictionary<string, int> _vocab = new(StringComparer.OrdinalIgnoreCase);
     private readonly float[]? _idf;
     private readonly List<string> _labels = [];
     private readonly int _ngramMax = 2;
     private readonly bool _isModelReady;
+    private volatile bool _disposed;
 
     public bool IsModelLoaded => _isModelReady;
 
@@ -129,14 +135,14 @@ public class IntentClassifier : IDisposable
             q.StartsWith("calc:", StringComparison.OrdinalIgnoreCase) || 
             q.Equals("calc", StringComparison.OrdinalIgnoreCase) ||
             q.StartsWith("=") ||
-            (Regex.IsMatch(q, @"^[\d\s\+\-\*\/\^\%\(\)\.\,]+$") && q.Any(c => c is '+' or '-' or '*' or '/' or '^' or '%')))
+            (CalcCharsPattern.IsMatch(q) && q.Any(c => c is '+' or '-' or '*' or '/' or '^' or '%')))
         {
             return new IntentResult { Intent = IntentType.Calculator, Confidence = 0.99f, ExtractedEntity = q };
         }
 
         if (q.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || 
             q.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-            Regex.IsMatch(q, @"^[a-zA-Z0-9\-]+\.(com|org|net|vn|io|dev|ai|app)($|\/)", RegexOptions.IgnoreCase))
+            DomainPattern.IsMatch(q))
         {
             return new IntentResult { Intent = IntentType.UrlWeb, Confidence = 0.99f, ExtractedEntity = q };
         }
@@ -148,7 +154,7 @@ public class IntentClassifier : IDisposable
             q.StartsWith("ask ai ", StringComparison.OrdinalIgnoreCase) ||
             q.StartsWith("ai ", StringComparison.OrdinalIgnoreCase))
         {
-            var cleanEntity = Regex.Replace(q, @"^(ai:\s*|\?\s*|hỏi ai\s*|hỏi\s*|ask ai\s*|ai\s+)", "", RegexOptions.IgnoreCase).Trim();
+            var cleanEntity = AiPrefixPattern.Replace(q, "").Trim();
             return new IntentResult { Intent = IntentType.AI, Confidence = 0.99f, ExtractedEntity = cleanEntity };
         }
 
@@ -158,7 +164,7 @@ public class IntentClassifier : IDisposable
         }
 
         // 2. ML ONNX Inference Engine
-        if (_isModelReady && _session != null && _idf != null)
+        if (!_disposed && _isModelReady && _session != null && _idf != null)
         {
             try
             {
@@ -204,7 +210,7 @@ public class IntentClassifier : IDisposable
         var features = new float[numFeatures];
 
         // Tokenization matching python pattern: r"(?u)\b\w+\b|[><=?:/\-]+"
-        var matches = Regex.Matches(text.ToLowerInvariant(), @"\b\w+\b|[><=?:/\-]+");
+        var matches = TokenPattern.Matches(text.ToLowerInvariant());
         var tokens = new List<string>();
         foreach (Match m in matches)
         {
@@ -285,6 +291,7 @@ public class IntentClassifier : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         _session?.Dispose();
         GC.SuppressFinalize(this);
     }

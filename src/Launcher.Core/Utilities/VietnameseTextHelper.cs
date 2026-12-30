@@ -14,19 +14,7 @@ public static class VietnameseTextHelper
         if (string.IsNullOrWhiteSpace(text))
             return string.Empty;
 
-        // Fast-path: If all characters are ASCII and neither 'đ' nor 'Đ', return original string (0 allocation)
-        bool hasNonAscii = false;
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c >= 128)
-            {
-                hasNonAscii = true;
-                break;
-            }
-        }
-
-        if (!hasNonAscii)
+        if (!HasNonAscii(text.AsSpan()))
             return text;
 
         var normalizedString = text.Normalize(NormalizationForm.FormD);
@@ -51,14 +39,7 @@ public static class VietnameseTextHelper
     }
 
     /// <summary>
-    /// Fast check if text has any non-ASCII character.
+    /// Fast SIMD-vectorized check if text has any non-ASCII character.
     /// </summary>
-    public static bool HasNonAscii(ReadOnlySpan<char> text)
-    {
-        for (int i = 0; i < text.Length; i++)
-        {
-            if (text[i] >= 128) return true;
-        }
-        return false;
-    }
+    public static bool HasNonAscii(ReadOnlySpan<char> text) => !Ascii.IsValid(text);
 }

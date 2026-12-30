@@ -11,7 +11,21 @@ namespace Launcher.App.Services;
 
 public static class IconExtractor
 {
+    private const int MaxCacheEntries = 512;
     private static readonly ConcurrentDictionary<string, ImageSource?> _cache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> GenericFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".md", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+        ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+        ".cs", ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".scss",
+        ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs", ".sql", ".log", ".rtf", ".epub",
+        ".zip", ".rar", ".7z", ".tar", ".gz",
+        ".mp3", ".wav", ".flac", ".m4a", ".ogg",
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp",
+        ".bat", ".cmd", ".ps1", ".sh"
+    };
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     private struct SHFILEINFO
@@ -146,7 +160,75 @@ public static class IconExtractor
         if (string.IsNullOrWhiteSpace(path))
             return null;
 
+        if (!path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) &&
+            !path.StartsWith("::", StringComparison.OrdinalIgnoreCase))
+        {
+            var ext = Path.GetExtension(path);
+            if (!string.IsNullOrEmpty(ext) && GenericFileExtensions.Contains(ext) && !Directory.Exists(path))
+            {
+                var extKey = "ext:" + ext.ToLowerInvariant();
+                if (_cache.TryGetValue(extKey, out var cachedByExt))
+                {
+                    return cachedByExt;
+                }
+
+                EnforceCacheLimit();
+                return _cache.GetOrAdd(extKey, _ => ExtractFileIconByExtension(ext));
+            }
+        }
+
+        if (_cache.TryGetValue(path, out var cached))
+        {
+            return cached;
+        }
+
+        EnforceCacheLimit();
         return _cache.GetOrAdd(path, ExtractIconInternal);
+    }
+
+    private static void EnforceCacheLimit()
+    {
+        if (_cache.Count < MaxCacheEntries)
+            return;
+
+        foreach (var key in _cache.Keys)
+        {
+            if (!key.StartsWith("ext:", StringComparison.Ordinal))
+            {
+                _cache.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private static ImageSource? ExtractFileIconByExtension(string extension)
+    {
+        try
+        {
+            var shinfo = new SHFILEINFO();
+            var flags = SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES;
+            var res = SHGetFileInfo("file" + extension, FILE_ATTRIBUTE_NORMAL, ref shinfo, (uint)Marshal.SizeOf(shinfo), flags);
+            if (res != IntPtr.Zero && shinfo.hIcon != IntPtr.Zero)
+            {
+                try
+                {
+                    var bitmapSource = Imaging.CreateBitmapSourceFromHIcon(
+                        shinfo.hIcon,
+                        Int32Rect.Empty,
+                        BitmapSizeOptions.FromEmptyOptions());
+                    bitmapSource.Freeze();
+                    return bitmapSource;
+                }
+                finally
+                {
+                    DestroyIcon(shinfo.hIcon);
+                }
+            }
+        }
+        catch
+        {
+            // Silently fallback
+        }
+        return null;
     }
 
     private static ImageSource? ExtractIconInternal(string path)

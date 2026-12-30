@@ -13,8 +13,15 @@ public partial class App : Application
 {
     private MainWindow? _mainWindow;
     private TrayIconService? _trayIconService;
+    private FileIndexer? _fileIndexer;
+    private Lazy<IntentClassifier>? _intentClassifier;
+    private OllamaProvider? _ollamaProvider;
+    private OllamaProcessService? _ollamaProcessService;
+    private EventWaitHandle? _showWindowEvent;
+    private CancellationTokenSource? _activationCts;
     private static Mutex? _singleInstanceMutex;
     private const string MutexName = "Local\\LAILauncher_SingleInstance_Mutex";
+    private const string ShowWindowEventName = "Local\\LAILauncher_ShowWindow_Event";
 
     public App()
     {
@@ -43,25 +50,106 @@ public partial class App : Application
         else _trayIconService.Hide();
     }
 
+    public void UpdateTrayHotkey(string hotkeyText)
+    {
+        _trayIconService?.UpdateHotkeyDisplay(hotkeyText);
+    }
+
+    public void PrepareForRestart()
+    {
+        try
+        {
+            _activationCts?.Cancel();
+            _activationCts?.Dispose();
+            _activationCts = null;
+            _showWindowEvent?.Dispose();
+            _showWindowEvent = null;
+        }
+        catch { }
+
+        try
+        {
+            _trayIconService?.Dispose();
+            _trayIconService = null;
+        }
+        catch { }
+
+        try
+        {
+            if (_singleInstanceMutex != null)
+            {
+                _singleInstanceMutex.ReleaseMutex();
+                _singleInstanceMutex.Dispose();
+                _singleInstanceMutex = null;
+            }
+        }
+        catch { }
+    }
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
-        bool createdNew;
-        try
+        bool isRestarting = e.Args.Any(a => string.Equals(a, "--restart", StringComparison.OrdinalIgnoreCase));
+        bool createdNew = false;
+        int maxAttempts = isRestarting ? 30 : 1;
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            _singleInstanceMutex = new Mutex(true, MutexName, out createdNew);
-        }
-        catch
-        {
-            createdNew = true;
+            try
+            {
+                var candidate = new Mutex(true, MutexName, out createdNew);
+                if (createdNew)
+                {
+                    _singleInstanceMutex = candidate;
+                    break;
+                }
+                candidate.Dispose();
+            }
+            catch
+            {
+                createdNew = true;
+                break;
+            }
+
+            if (attempt + 1 < maxAttempts)
+            {
+                await Task.Delay(100);
+            }
         }
 
         if (!createdNew)
         {
+            try
+            {
+                using var existingEvent = EventWaitHandle.OpenExisting(ShowWindowEventName);
+                existingEvent.Set();
+            }
+            catch { }
+
             Shutdown();
             return;
         }
+
+        try
+        {
+            _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
+            _activationCts = new CancellationTokenSource();
+            var activationToken = _activationCts.Token;
+            var waitEvent = _showWindowEvent;
+            _ = Task.Run(() =>
+            {
+                var handles = new[] { waitEvent, activationToken.WaitHandle };
+                while (!activationToken.IsCancellationRequested)
+                {
+                    int signaled = WaitHandle.WaitAny(handles);
+                    if (signaled != 0) break;
+
+                    Dispatcher.BeginInvoke(() => _mainWindow?.ShowLauncher());
+                }
+            }, activationToken);
+        }
+        catch { }
 
         Launcher.Core.Utilities.ClipboardHelper.CustomHandler = text =>
         {
@@ -91,29 +179,41 @@ public partial class App : Application
             var historyRepo = new SearchHistoryRepository(connFactory);
             var settingsRepo = new SettingsRepository(connFactory);
 
-            // Load Language before instantiating UI windows
-            var savedLang = await settingsRepo.GetAsync("AppLanguage");
+            // Load all settings in one batch before instantiating UI windows
+            var allSettings = await settingsRepo.GetAllAsync();
+            allSettings.TryGetValue("AppLanguage", out var savedLang);
             LocalizationService.SetLanguage(savedLang ?? LocalizationService.Vietnamese);
 
-            // 3. Initialize Indexers & Providers
+            // 3. Initialize Indexers (and ONNX Classifier lazily when disabled)
             var appIndexer = new AppIndexer(appRepo);
-            try
-            {
-                await appIndexer.InitializeAsync();
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"AppIndexer init failed: {ex.Message}");
-            }
-
             var fileIndexer = new FileIndexer(fileRepo);
-            try
+            _fileIndexer = fileIndexer;
+
+            allSettings.TryGetValue("AIEnableIntentClassifier", out var enableIntentStr);
+            bool enableIntentClassifier = string.IsNullOrWhiteSpace(enableIntentStr) || !bool.TryParse(enableIntentStr, out var eic) || eic;
+            var lazyClassifier = new Lazy<IntentClassifier>(() => new IntentClassifier(), LazyThreadSafetyMode.ExecutionAndPublication);
+            _intentClassifier = lazyClassifier;
+
+            var appInitTask = Task.Run(async () =>
             {
-                await fileIndexer.InitializeAsync();
+                try { await appIndexer.InitializeAsync(); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"AppIndexer init failed: {ex.Message}"); }
+            });
+
+            var fileInitTask = Task.Run(async () =>
+            {
+                try { await fileIndexer.InitializeAsync(); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"FileIndexer init failed: {ex.Message}"); }
+            });
+
+            if (enableIntentClassifier)
+            {
+                var classifierTask = Task.Run(() => _ = lazyClassifier.Value);
+                await Task.WhenAll(appInitTask, fileInitTask, classifierTask);
             }
-            catch (Exception ex)
+            else
             {
-                System.Diagnostics.Debug.WriteLine($"FileIndexer init failed: {ex.Message}");
+                await Task.WhenAll(appInitTask, fileInitTask);
             }
 
             _ = Task.Run(async () =>
@@ -160,20 +260,23 @@ public partial class App : Application
             });
 
             var actionRunner = new ActionRunner(historyRepo, appRepo);
+            actionRunner.AppLaunched += appIndexer.NotifyAppLaunched;
 
             // 5. Initialize AI components
-            var savedAiEndpoint = await settingsRepo.GetAsync("AIOllamaEndpoint");
-            var savedAiModel = await settingsRepo.GetAsync("AIOllamaModel");
+            allSettings.TryGetValue("AIOllamaEndpoint", out var savedAiEndpoint);
+            allSettings.TryGetValue("AIOllamaModel", out var savedAiModel);
 
             var ollamaProvider = new OllamaProvider(
                 endpoint: !string.IsNullOrWhiteSpace(savedAiEndpoint) ? savedAiEndpoint : "http://localhost:11434",
                 defaultModel: !string.IsNullOrWhiteSpace(savedAiModel) ? savedAiModel : "llama3.2:1b"
             );
+            _ollamaProvider = ollamaProvider;
             var ollamaProcessService = new OllamaProcessService(ollamaProvider);
-            var intentClassifier = new IntentClassifier();
+            _ollamaProcessService = ollamaProcessService;
 
-            var aiPlugin = new AIPlugin(ollamaProvider, intentClassifier)
+            var aiPlugin = new AIPlugin(ollamaProvider, lazyClassifier)
             {
+                EnableIntentClassifier = enableIntentClassifier,
                 GetClipboardText = () =>
                 {
                     try { return Clipboard.GetText(); }
@@ -224,7 +327,7 @@ public partial class App : Application
                 },
                 onExit: () => Shutdown());
 
-            var showTrayStr = await settingsRepo.GetAsync("AppShowTrayIcon");
+            allSettings.TryGetValue("AppShowTrayIcon", out var showTrayStr);
             bool showTray = string.IsNullOrWhiteSpace(showTrayStr) || (bool.TryParse(showTrayStr, out var st) && st);
             if (showTray)
             {
@@ -233,7 +336,7 @@ public partial class App : Application
 
             _mainWindow.Show();
 
-            var startOllamaWithApp = await settingsRepo.GetAsync("AIOllamaStartWithApp");
+            allSettings.TryGetValue("AIOllamaStartWithApp", out var startOllamaWithApp);
             if (bool.TryParse(startOllamaWithApp, out var shouldStartOllama) && shouldStartOllama)
             {
                 _ = Task.Run(async () =>
@@ -252,6 +355,26 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try
+        {
+            _activationCts?.Cancel();
+            _activationCts?.Dispose();
+            _showWindowEvent?.Dispose();
+        }
+        catch { }
+
+        try { _fileIndexer?.Dispose(); } catch { }
+        try
+        {
+            if (_intentClassifier?.IsValueCreated == true)
+            {
+                _intentClassifier.Value.Dispose();
+            }
+        }
+        catch { }
+        try { _ollamaProcessService?.Dispose(); } catch { }
+        try { _ollamaProvider?.Dispose(); } catch { }
+
         try
         {
             _trayIconService?.Dispose();

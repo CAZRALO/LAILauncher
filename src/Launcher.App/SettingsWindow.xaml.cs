@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Launcher.AI;
 using Launcher.App.Services;
 using Launcher.Core.Utilities;
@@ -25,6 +26,16 @@ public sealed record ProcessItemInfo(
 
 public partial class SettingsWindow : Window
 {
+    private static SolidColorBrush FreezeBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static readonly SolidColorBrush BrushConnected = FreezeBrush(0x10, 0xB9, 0x81);
+    private static readonly SolidColorBrush BrushDisconnected = FreezeBrush(0xEF, 0x44, 0x44);
+
     private static readonly HashSet<string> CriticalProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "system", "idle", "smss", "csrss", "wininit", "winlogon",
@@ -46,6 +57,16 @@ public partial class SettingsWindow : Window
     private readonly Action<double, double>? _onWindowSizeUpdated;
     private readonly Action<string>? _onMoveWindowPreset;
     private readonly Action? _onBehaviorSettingsUpdated;
+    private readonly Action<bool>? _onIntentClassifierToggled;
+
+    private readonly DispatcherTimer _glassOpacitySaveTimer;
+    private readonly DispatcherTimer _windowSizeSaveTimer;
+    private double? _pendingGlassOpacity;
+    private (double Width, double Height)? _pendingWindowSize;
+    private int _pendingVolume = -1;
+    private int _volumeWorkerRunning;
+    private int _pendingBrightness = -1;
+    private int _brightnessWorkerRunning;
 
     private bool _isLoading = true;
     private bool _isSliderSyncing;
@@ -66,7 +87,8 @@ public partial class SettingsWindow : Window
         IFileRepository? fileRepo = null,
         Action<double, double>? onWindowSizeUpdated = null,
         Action<string>? onMoveWindowPreset = null,
-        Action? onBehaviorSettingsUpdated = null)
+        Action? onBehaviorSettingsUpdated = null,
+        Action<bool>? onIntentClassifierToggled = null)
     {
         InitializeComponent();
         _settingsRepo = settingsRepo;
@@ -83,11 +105,49 @@ public partial class SettingsWindow : Window
         _onWindowSizeUpdated = onWindowSizeUpdated;
         _onMoveWindowPreset = onMoveWindowPreset;
         _onBehaviorSettingsUpdated = onBehaviorSettingsUpdated;
+        _onIntentClassifierToggled = onIntentClassifierToggled;
+
+        _glassOpacitySaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _glassOpacitySaveTimer.Tick += async (_, _) => await FlushPendingGlassOpacityAsync();
+
+        _windowSizeSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _windowSizeSaveTimer.Tick += async (_, _) => await FlushPendingWindowSizeAsync();
 
         MaxHeight = SystemParameters.WorkArea.Height + 14;
         MaxWidth = SystemParameters.WorkArea.Width + 14;
 
         Loaded += OnLoaded;
+        Closing += OnSettingsClosing;
+    }
+
+    private async void OnSettingsClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        await FlushPendingGlassOpacityAsync();
+        await FlushPendingWindowSizeAsync();
+    }
+
+    private async Task FlushPendingGlassOpacityAsync()
+    {
+        _glassOpacitySaveTimer.Stop();
+        if (_pendingGlassOpacity is double opacity)
+        {
+            _pendingGlassOpacity = null;
+            await _settingsRepo.SetAsync("AppGlassOpacity", opacity.ToString("F2", CultureInfo.InvariantCulture));
+        }
+    }
+
+    private async Task FlushPendingWindowSizeAsync()
+    {
+        _windowSizeSaveTimer.Stop();
+        if (_pendingWindowSize is var (w, h))
+        {
+            _pendingWindowSize = null;
+            await _settingsRepo.SetBatchAsync(
+            [
+                new("AppWindowWidth", ((int)w).ToString(CultureInfo.InvariantCulture)),
+                new("AppWindowHeight", ((int)h).ToString(CultureInfo.InvariantCulture))
+            ]);
+        }
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -97,17 +157,29 @@ public partial class SettingsWindow : Window
         await LoadSettingsAsync();
     }
 
+    private static string? GetSetting(IReadOnlyDictionary<string, string> settings, string key) =>
+        settings.TryGetValue(key, out var val) ? val : null;
+
+    private static bool GetBoolSetting(IReadOnlyDictionary<string, string> settings, string key, bool defaultValue)
+    {
+        var raw = GetSetting(settings, key);
+        return string.IsNullOrWhiteSpace(raw)
+            ? defaultValue
+            : (bool.TryParse(raw, out var val) ? val : defaultValue);
+    }
+
     private async Task LoadSettingsAsync()
     {
         _isLoading = true;
         try
         {
-            await LoadLanguageAsync();
-            await LoadGeneralSettingsAsync();
+            var settings = await _settingsRepo.GetAllAsync();
+            LoadLanguage(settings);
+            LoadGeneralSettings(settings);
             LoadAppearanceSettings();
-            await LoadWindowAndDisplaySettingsAsync();
-            await LoadAppsBehaviorSettingsAsync();
-            await LoadAISettingsAsync();
+            LoadWindowAndDisplaySettings(settings);
+            await LoadAppsBehaviorSettingsAsync(settings);
+            await LoadAISettingsAsync(settings);
             LoadAboutInfo();
         }
         finally
@@ -237,9 +309,9 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private async Task LoadLanguageAsync()
+    private void LoadLanguage(IReadOnlyDictionary<string, string> settings)
     {
-        var savedLang = await _settingsRepo.GetAsync("AppLanguage");
+        var savedLang = GetSetting(settings, "AppLanguage");
         string lang = string.IsNullOrWhiteSpace(savedLang)
             ? LocalizationService.CurrentLanguage
             : savedLang;
@@ -280,9 +352,9 @@ public partial class SettingsWindow : Window
 
     #region Tab 0: General & Hotkey
 
-    private async Task LoadGeneralSettingsAsync()
+    private void LoadGeneralSettings(IReadOnlyDictionary<string, string> settings)
     {
-        var savedHotkey = await _settingsRepo.GetAsync("AppHotkey");
+        var savedHotkey = GetSetting(settings, "AppHotkey");
         var currentHotkeyStr = !string.IsNullOrWhiteSpace(savedHotkey)
             ? savedHotkey
             : (_hotkey != null ? GlobalHotkey.FormatHotkey(_hotkey.Modifiers, _hotkey.Key) : "Alt + Space");
@@ -508,7 +580,9 @@ public partial class SettingsWindow : Window
         try
         {
             var color = (Color)ColorConverter.ConvertFromString(hex);
-            border.Background = new SolidColorBrush(color);
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            border.Background = brush;
         }
         catch
         {
@@ -548,8 +622,11 @@ public partial class SettingsWindow : Window
         if (_isLoading) return;
         var os = OsStyleLinuxRadio.IsChecked == true ? OsStyle.Linux : OsStyle.Windows;
         ThemeManager.SetOsStyle(os);
-        await _settingsRepo.SetAsync("AppOsStyle", os.ToString());
-        await _settingsRepo.SetAsync("AppTheme", ThemeManager.CurrentTheme.ToString());
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppOsStyle", os.ToString()),
+            new("AppTheme", ThemeManager.CurrentTheme.ToString())
+        ]);
         SyncThemeSelectionControls();
     }
 
@@ -583,11 +660,14 @@ public partial class SettingsWindow : Window
 
         ThemeManager.ApplyThemePreset(selected.Mode);
         ThemeManager.EnableWindowBlur(this);
-        await _settingsRepo.SetAsync("AppTheme", selected.Mode.ToString());
-        await _settingsRepo.SetAsync("AppAccentColor", string.Empty);
-        await _settingsRepo.SetAsync("AppGlassTintColor", string.Empty);
-        await _settingsRepo.SetAsync("AppAccentFromWindows", ThemeManager.UseWindowsAccentColor.ToString());
-        await _settingsRepo.SetAsync("AppForcedLightMode", ThemeManager.ForcedLightMode?.ToString() ?? string.Empty);
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppTheme", selected.Mode.ToString()),
+            new("AppAccentColor", string.Empty),
+            new("AppGlassTintColor", string.Empty),
+            new("AppAccentFromWindows", ThemeManager.UseWindowsAccentColor.ToString()),
+            new("AppForcedLightMode", ThemeManager.ForcedLightMode?.ToString() ?? string.Empty)
+        ]);
         SyncThemeSelectionControls();
     }
 
@@ -600,7 +680,7 @@ public partial class SettingsWindow : Window
         SyncThemeSelectionControls();
     }
 
-    private async void OnGlassOpacityChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void OnGlassOpacityChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (GlassOpacityText != null)
         {
@@ -610,7 +690,9 @@ public partial class SettingsWindow : Window
         if (_isLoading) return;
         double opacity = Math.Clamp(e.NewValue / 100.0, 0.35, 1.0);
         ApplyCurrentThemeConfiguration(glassOpacity: opacity);
-        await _settingsRepo.SetAsync("AppGlassOpacity", opacity.ToString("F2", CultureInfo.InvariantCulture));
+        _pendingGlassOpacity = opacity;
+        _glassOpacitySaveTimer.Stop();
+        _glassOpacitySaveTimer.Start();
     }
 
     private async void OnGlassTintWithAccentChanged(object sender, RoutedEventArgs e)
@@ -645,8 +727,11 @@ public partial class SettingsWindow : Window
     {
         ThemeManager.SetGlassTint(null);
         ThemeManager.SetGlassTintWithAccent(false);
-        await _settingsRepo.SetAsync("AppGlassTintColor", string.Empty);
-        await _settingsRepo.SetAsync("AppGlassTintWithAccent", "false");
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppGlassTintColor", string.Empty),
+            new("AppGlassTintWithAccent", "false")
+        ]);
         SyncThemeSelectionControls();
     }
 
@@ -654,8 +739,11 @@ public partial class SettingsWindow : Window
     {
         if (!TryNormalizeHex(rawHex, out var normalized)) return;
         ApplyCurrentThemeConfiguration(glassTintHex: normalized, glassTintWithAccent: false);
-        await _settingsRepo.SetAsync("AppGlassTintColor", normalized);
-        await _settingsRepo.SetAsync("AppGlassTintWithAccent", "false");
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppGlassTintColor", normalized),
+            new("AppGlassTintWithAccent", "false")
+        ]);
         SyncThemeSelectionControls();
     }
 
@@ -698,8 +786,11 @@ public partial class SettingsWindow : Window
     private async void OnResetAccentClicked(object sender, RoutedEventArgs e)
     {
         ThemeManager.ApplyCustomAccentColor(null);
-        await _settingsRepo.SetAsync("AppAccentColor", string.Empty);
-        await _settingsRepo.SetAsync("AppAccentFromWindows", "false");
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppAccentColor", string.Empty),
+            new("AppAccentFromWindows", "false")
+        ]);
         SyncThemeSelectionControls();
     }
 
@@ -707,8 +798,11 @@ public partial class SettingsWindow : Window
     {
         if (!TryNormalizeHex(rawHex, out var normalized)) return;
         ApplyCurrentThemeConfiguration(accentHex: normalized, useWindowsAccent: false);
-        await _settingsRepo.SetAsync("AppAccentColor", normalized);
-        await _settingsRepo.SetAsync("AppAccentFromWindows", "false");
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppAccentColor", normalized),
+            new("AppAccentFromWindows", "false")
+        ]);
         SyncThemeSelectionControls();
     }
 
@@ -736,13 +830,13 @@ public partial class SettingsWindow : Window
 
     #region Tab 2: Window Size, Position & Multi-Display
 
-    private async Task LoadWindowAndDisplaySettingsAsync()
+    private void LoadWindowAndDisplaySettings(IReadOnlyDictionary<string, string> settings)
     {
         _isSliderSyncing = true;
         try
         {
-            var savedW = await _settingsRepo.GetAsync("AppWindowWidth");
-            var savedH = await _settingsRepo.GetAsync("AppWindowHeight");
+            var savedW = GetSetting(settings, "AppWindowWidth");
+            var savedH = GetSetting(settings, "AppWindowHeight");
             double w = double.TryParse(savedW, NumberStyles.Float, CultureInfo.InvariantCulture, out var pw) ? Math.Clamp(pw, 520, 1120) : 680;
             double h = double.TryParse(savedH, NumberStyles.Float, CultureInfo.InvariantCulture, out var ph) ? Math.Clamp(ph, 340, 820) : 460;
 
@@ -758,7 +852,7 @@ public partial class SettingsWindow : Window
 
         RefreshMonitorsList();
 
-        var savedMonMode = await _settingsRepo.GetAsync("AppMonitorTargetMode");
+        var savedMonMode = GetSetting(settings, "AppMonitorTargetMode");
         var monMode = Enum.TryParse<MonitorTargetMode>(savedMonMode, true, out var pm) ? pm : MonitorTargetMode.Cursor;
         MonitorModeCursorRadio.IsChecked = monMode == MonitorTargetMode.Cursor;
         MonitorModePrimaryRadio.IsChecked = monMode == MonitorTargetMode.Primary;
@@ -766,7 +860,7 @@ public partial class SettingsWindow : Window
         MonitorModeSpecificRadio.IsChecked = monMode == MonitorTargetMode.Specific;
         SpecificMonitorPanel.Visibility = monMode == MonitorTargetMode.Specific ? Visibility.Visible : Visibility.Collapsed;
 
-        var specificDevice = await _settingsRepo.GetAsync("AppMonitorSpecificDevice");
+        var specificDevice = GetSetting(settings, "AppMonitorSpecificDevice");
         if (!string.IsNullOrEmpty(specificDevice))
         {
             foreach (var item in SpecificMonitorCombo.Items.OfType<ComboBoxItem>())
@@ -779,20 +873,26 @@ public partial class SettingsWindow : Window
             }
         }
 
-        var savedPosMode = await _settingsRepo.GetAsync("AppWindowPositionMode");
+        var savedPosMode = GetSetting(settings, "AppWindowPositionMode");
         var posMode = Enum.TryParse<WindowVerticalPosition>(savedPosMode, true, out var vp) ? vp : WindowVerticalPosition.TopCenter;
         PositionTopCenterRadio.IsChecked = posMode == WindowVerticalPosition.TopCenter;
         PositionCenterRadio.IsChecked = posMode == WindowVerticalPosition.Center;
 
-        await RefreshSavedPositionStatusAsync();
+        ApplySavedPositionStatus(settings);
     }
 
     private async Task RefreshSavedPositionStatusAsync()
     {
-        var enabledStr = await _settingsRepo.GetAsync("AppWindowCustomPositionEnabled");
+        var settings = await _settingsRepo.GetAllAsync();
+        ApplySavedPositionStatus(settings);
+    }
+
+    private void ApplySavedPositionStatus(IReadOnlyDictionary<string, string> settings)
+    {
+        var enabledStr = GetSetting(settings, "AppWindowCustomPositionEnabled");
         bool hasCustom = bool.TryParse(enabledStr, out var b) && b;
-        var xStr = await _settingsRepo.GetAsync("AppWindowCustomPositionX");
-        var yStr = await _settingsRepo.GetAsync("AppWindowCustomPositionY");
+        var xStr = GetSetting(settings, "AppWindowCustomPositionX");
+        var yStr = GetSetting(settings, "AppWindowCustomPositionY");
 
         if (hasCustom &&
             double.TryParse(xStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var px) &&
@@ -812,7 +912,7 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private async void OnLauncherSizeSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void OnLauncherSizeSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (LauncherWidthSlider == null || LauncherHeightSlider == null) return;
         double w = Math.Round(LauncherWidthSlider.Value);
@@ -822,9 +922,10 @@ public partial class SettingsWindow : Window
 
         if (_isLoading || _isSliderSyncing) return;
 
-        await _settingsRepo.SetAsync("AppWindowWidth", ((int)w).ToString(CultureInfo.InvariantCulture));
-        await _settingsRepo.SetAsync("AppWindowHeight", ((int)h).ToString(CultureInfo.InvariantCulture));
         _onWindowSizeUpdated?.Invoke(w, h);
+        _pendingWindowSize = (w, h);
+        _windowSizeSaveTimer.Stop();
+        _windowSizeSaveTimer.Start();
     }
 
     private async void OnSizePresetClicked(object sender, RoutedEventArgs e)
@@ -851,8 +952,13 @@ public partial class SettingsWindow : Window
             _isSliderSyncing = false;
         }
 
-        await _settingsRepo.SetAsync("AppWindowWidth", ((int)LauncherWidthSlider.Value).ToString(CultureInfo.InvariantCulture));
-        await _settingsRepo.SetAsync("AppWindowHeight", ((int)LauncherHeightSlider.Value).ToString(CultureInfo.InvariantCulture));
+        _windowSizeSaveTimer.Stop();
+        _pendingWindowSize = null;
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppWindowWidth", ((int)LauncherWidthSlider.Value).ToString(CultureInfo.InvariantCulture)),
+            new("AppWindowHeight", ((int)LauncherHeightSlider.Value).ToString(CultureInfo.InvariantCulture))
+        ]);
         _onWindowSizeUpdated?.Invoke(LauncherWidthSlider.Value, LauncherHeightSlider.Value);
     }
 
@@ -1040,23 +1146,15 @@ public partial class SettingsWindow : Window
 
     #region Tab 3: Apps, Tray Behavior & Background Processes
 
-    private async Task LoadAppsBehaviorSettingsAsync()
+    private async Task LoadAppsBehaviorSettingsAsync(IReadOnlyDictionary<string, string> settings)
     {
-        ShowTrayIconCheckBox.IsChecked = await GetBoolSettingAsync("AppShowTrayIcon", defaultValue: true);
-        MinimizeToTrayCheckBox.IsChecked = await GetBoolSettingAsync("AppMinimizeToTray", defaultValue: true);
-        HideOnDeactivateCheckBox.IsChecked = await GetBoolSettingAsync("AppHideOnDeactivate", defaultValue: true);
-        RememberLastQueryCheckBox.IsChecked = await GetBoolSettingAsync("AppRememberLastQuery", defaultValue: false);
-        ShowQuickStripCheckBox.IsChecked = await GetBoolSettingAsync("AppShowQuickStrip", defaultValue: false);
+        ShowTrayIconCheckBox.IsChecked = GetBoolSetting(settings, "AppShowTrayIcon", defaultValue: true);
+        MinimizeToTrayCheckBox.IsChecked = GetBoolSetting(settings, "AppMinimizeToTray", defaultValue: true);
+        HideOnDeactivateCheckBox.IsChecked = GetBoolSetting(settings, "AppHideOnDeactivate", defaultValue: true);
+        RememberLastQueryCheckBox.IsChecked = GetBoolSetting(settings, "AppRememberLastQuery", defaultValue: false);
+        ShowQuickStripCheckBox.IsChecked = GetBoolSetting(settings, "AppShowQuickStrip", defaultValue: false);
 
         await RefreshIndexCountsAsync();
-    }
-
-    private async Task<bool> GetBoolSettingAsync(string key, bool defaultValue)
-    {
-        var raw = await _settingsRepo.GetAsync(key);
-        return string.IsNullOrWhiteSpace(raw)
-            ? defaultValue
-            : (bool.TryParse(raw, out var val) ? val : defaultValue);
     }
 
     private async void OnAppBehaviorToggleChanged(object sender, RoutedEventArgs e)
@@ -1095,8 +1193,8 @@ public partial class SettingsWindow : Window
     {
         try
         {
-            int appCount = _appRepo != null ? (await _appRepo.GetAllAsync()).Count() : 0;
-            int fileCount = _fileRepo != null ? (await _fileRepo.GetAllAsync()).Count() : 0;
+            int appCount = _appRepo != null ? await _appRepo.GetCountAsync() : 0;
+            int fileCount = _fileRepo != null ? await _fileRepo.GetCountAsync() : 0;
 
             bool isEn = LocalizationService.CurrentLanguage == LocalizationService.English;
             if (IndexedAppsCountText != null)
@@ -1402,8 +1500,45 @@ public partial class SettingsWindow : Window
     {
         if (_isLoading || _isSliderSyncing) return;
         int vol = (int)Math.Round(e.NewValue);
-        WindowsControlService.SetMasterVolume(vol);
         WindowsVolumeValueText.Text = $"{vol}%";
+        Interlocked.Exchange(ref _pendingVolume, vol);
+
+        if (Interlocked.CompareExchange(ref _volumeWorkerRunning, 1, 0) == 0)
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        int next = Interlocked.Exchange(ref _pendingVolume, -1);
+                        if (next < 0) break;
+                        WindowsControlService.SetMasterVolume(next);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _volumeWorkerRunning, 0);
+                    if (Volatile.Read(ref _pendingVolume) >= 0 &&
+                        Interlocked.CompareExchange(ref _volumeWorkerRunning, 1, 0) == 0)
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                int next = Interlocked.Exchange(ref _pendingVolume, -1);
+                                if (next < 0) break;
+                                WindowsControlService.SetMasterVolume(next);
+                            }
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _volumeWorkerRunning, 0);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     private async void OnWindowsToggleMuteClicked(object sender, RoutedEventArgs e)
@@ -1421,8 +1556,45 @@ public partial class SettingsWindow : Window
     {
         if (_isLoading || _isSliderSyncing) return;
         int b = (int)Math.Round(e.NewValue);
-        WindowsControlService.SetBrightness(b);
         WindowsBrightnessValueText.Text = $"{b}%";
+        Interlocked.Exchange(ref _pendingBrightness, b);
+
+        if (Interlocked.CompareExchange(ref _brightnessWorkerRunning, 1, 0) == 0)
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        int next = Interlocked.Exchange(ref _pendingBrightness, -1);
+                        if (next < 0) break;
+                        WindowsControlService.SetBrightness(next);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _brightnessWorkerRunning, 0);
+                    if (Volatile.Read(ref _pendingBrightness) >= 0 &&
+                        Interlocked.CompareExchange(ref _brightnessWorkerRunning, 1, 0) == 0)
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                int next = Interlocked.Exchange(ref _pendingBrightness, -1);
+                                if (next < 0) break;
+                                WindowsControlService.SetBrightness(next);
+                            }
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _brightnessWorkerRunning, 0);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     private async void OnSetBrightness25Clicked(object sender, RoutedEventArgs e)
@@ -1462,22 +1634,22 @@ public partial class SettingsWindow : Window
 
     #region Tab 5: Local AI (Ollama)
 
-    private async Task LoadAISettingsAsync()
+    private async Task LoadAISettingsAsync(IReadOnlyDictionary<string, string> settings)
     {
-        var endpoint = await _settingsRepo.GetAsync("AIOllamaEndpoint");
+        var endpoint = GetSetting(settings, "AIOllamaEndpoint");
         if (string.IsNullOrWhiteSpace(endpoint))
         {
             endpoint = _aiProvider?.CurrentEndpoint ?? "http://localhost:11434";
         }
         OllamaEndpointTextBox.Text = endpoint;
 
-        StartOllamaWithAppCheckBox.IsChecked = await GetBoolSettingAsync("AIOllamaStartWithApp", true);
-        EnableIntentClassifierCheckBox.IsChecked = await GetBoolSettingAsync("AIEnableIntentClassifier", true);
+        StartOllamaWithAppCheckBox.IsChecked = GetBoolSetting(settings, "AIOllamaStartWithApp", true);
+        EnableIntentClassifierCheckBox.IsChecked = GetBoolSetting(settings, "AIEnableIntentClassifier", true);
 
-        await RefreshOllamaStatusAndModelsAsync();
+        await RefreshOllamaStatusAndModelsAsync(GetSetting(settings, "AIOllamaModel"));
     }
 
-    private async Task RefreshOllamaStatusAndModelsAsync()
+    private async Task RefreshOllamaStatusAndModelsAsync(string? preloadedModel = null)
     {
         if (_aiProvider == null)
         {
@@ -1493,7 +1665,7 @@ public partial class SettingsWindow : Window
             ? (isEn ? $"Connected to {_aiProvider.CurrentEndpoint}" : $"Đã kết nối: {_aiProvider.CurrentEndpoint}")
             : (isEn ? "Ollama server not responding" : "Không thể kết nối máy chủ Ollama"));
 
-        var savedModel = await _settingsRepo.GetAsync("AIOllamaModel");
+        var savedModel = preloadedModel ?? await _settingsRepo.GetAsync("AIOllamaModel");
         var currentModel = !string.IsNullOrWhiteSpace(savedModel) ? savedModel : _aiProvider.DefaultModel;
 
         if (healthy)
@@ -1526,9 +1698,7 @@ public partial class SettingsWindow : Window
         OllamaStatusText.Text = text;
         if (OllamaStatusBorder != null)
         {
-            OllamaStatusBorder.BorderBrush = connected
-                ? new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81))
-                : new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+            OllamaStatusBorder.BorderBrush = connected ? BrushConnected : BrushDisconnected;
         }
     }
 
@@ -1586,7 +1756,7 @@ public partial class SettingsWindow : Window
     {
         if (AboutAppVersionText != null)
         {
-            AboutAppVersionText.Text = "v1.0.0 (.NET 8 Windows Desktop)";
+            AboutAppVersionText.Text = "v1.0.1 (.NET 8 Windows Desktop)";
         }
         if (AboutRuntimeText != null)
         {
@@ -1621,7 +1791,7 @@ public partial class SettingsWindow : Window
     {
         var sb = new StringBuilder();
         sb.AppendLine("LAILauncher Diagnostics");
-        sb.AppendLine($"- Version: 1.0.0");
+        sb.AppendLine($"- Version: 1.0.1");
         sb.AppendLine($"- OS: {Environment.OSVersion}");
         sb.AppendLine($"- Runtime: .NET {Environment.Version} ({(Environment.Is64BitProcess ? "x64" : "x86")})");
         sb.AppendLine($"- Language: {LocalizationService.CurrentLanguage}");
@@ -1629,7 +1799,7 @@ public partial class SettingsWindow : Window
         sb.AppendLine($"- Chrome Style: {ThemeManager.CurrentOsStyle} / {ThemeManager.CurrentUiStyle}");
         sb.AppendLine($"- Monitors: {_detectedMonitors.Count}");
         sb.AppendLine($"- Data Path: {GetAppDataDirectory()}");
-        Clipboard.SetText(sb.ToString());
+        ClipboardHelper.SetText(sb.ToString());
 
         bool isEn = LocalizationService.CurrentLanguage == LocalizationService.English;
         MessageBox.Show(
@@ -1651,26 +1821,29 @@ public partial class SettingsWindow : Window
 
         if (confirm != MessageBoxResult.Yes) return;
 
-        await _settingsRepo.SetAsync("AppTheme", ThemeMode.Windows11.ToString());
-        await _settingsRepo.SetAsync("AppOsStyle", OsStyle.Windows.ToString());
-        await _settingsRepo.SetAsync("AppUiStyle", UiStyle.ModernGlass.ToString());
-        await _settingsRepo.SetAsync("AppForcedLightMode", "");
-        await _settingsRepo.SetAsync("AppGlassEnabled", "true");
-        await _settingsRepo.SetAsync("AppGlassOpacity", "0.85");
-        await _settingsRepo.SetAsync("AppGlassTintWithAccent", "false");
-        await _settingsRepo.SetAsync("AppAccentFromWindows", "false");
-        await _settingsRepo.SetAsync("AppAccentOnBorder", "false");
-        await _settingsRepo.SetAsync("AppAccentColor", string.Empty);
-        await _settingsRepo.SetAsync("AppGlassTintColor", string.Empty);
-        await _settingsRepo.SetAsync("AppLanguage", LocalizationService.Vietnamese);
-        await _settingsRepo.SetAsync("AppWindowWidth", "680");
-        await _settingsRepo.SetAsync("AppWindowHeight", "460");
-        await _settingsRepo.SetAsync("AppWindowCustomPositionEnabled", "false");
-        await _settingsRepo.SetAsync("AppShowTrayIcon", "true");
-        await _settingsRepo.SetAsync("AppMinimizeToTray", "true");
-        await _settingsRepo.SetAsync("AppHideOnDeactivate", "true");
-        await _settingsRepo.SetAsync("AppRememberLastQuery", "false");
-        await _settingsRepo.SetAsync("AppShowQuickStrip", "false");
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppTheme", ThemeMode.Windows11.ToString()),
+            new("AppOsStyle", OsStyle.Windows.ToString()),
+            new("AppUiStyle", UiStyle.ModernGlass.ToString()),
+            new("AppForcedLightMode", ""),
+            new("AppGlassEnabled", "true"),
+            new("AppGlassOpacity", "0.85"),
+            new("AppGlassTintWithAccent", "false"),
+            new("AppAccentFromWindows", "false"),
+            new("AppAccentOnBorder", "false"),
+            new("AppAccentColor", string.Empty),
+            new("AppGlassTintColor", string.Empty),
+            new("AppLanguage", LocalizationService.Vietnamese),
+            new("AppWindowWidth", "680"),
+            new("AppWindowHeight", "460"),
+            new("AppWindowCustomPositionEnabled", "false"),
+            new("AppShowTrayIcon", "true"),
+            new("AppMinimizeToTray", "true"),
+            new("AppHideOnDeactivate", "true"),
+            new("AppRememberLastQuery", "false"),
+            new("AppShowQuickStrip", "false")
+        ]);
 
         LocalizationService.SetLanguage(LocalizationService.Vietnamese);
         ThemeManager.LoadConfiguration(
@@ -1698,17 +1871,24 @@ public partial class SettingsWindow : Window
         var exe = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(exe))
         {
-            Process.Start(new ProcessStartInfo { FileName = exe, UseShellExecute = true });
+            (Application.Current as App)?.PrepareForRestart();
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = "--restart",
+                UseShellExecute = true
+            });
         }
         Application.Current.Shutdown();
     }
 
     private async void OnSaveAndCloseClicked(object sender, RoutedEventArgs e)
     {
+        var batch = new List<KeyValuePair<string, string>>();
         var endpoint = OllamaEndpointTextBox?.Text?.Trim();
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
-            await _settingsRepo.SetAsync("AIOllamaEndpoint", endpoint);
+            batch.Add(new("AIOllamaEndpoint", endpoint));
             _aiProvider?.UpdateEndpoint(endpoint);
         }
 
@@ -1717,15 +1897,19 @@ public partial class SettingsWindow : Window
             : OllamaModelComboBox?.SelectedItem as string;
         if (!string.IsNullOrWhiteSpace(model))
         {
-            await _settingsRepo.SetAsync("AIOllamaModel", model);
+            batch.Add(new("AIOllamaModel", model));
             if (_aiProvider != null)
             {
                 _aiProvider.DefaultModel = model;
             }
         }
 
-        await _settingsRepo.SetAsync("AIOllamaStartWithApp", (StartOllamaWithAppCheckBox.IsChecked == true).ToString());
-        await _settingsRepo.SetAsync("AIEnableIntentClassifier", (EnableIntentClassifierCheckBox.IsChecked == true).ToString());
+        bool enableIntent = EnableIntentClassifierCheckBox.IsChecked == true;
+        batch.Add(new("AIOllamaStartWithApp", (StartOllamaWithAppCheckBox.IsChecked == true).ToString()));
+        batch.Add(new("AIEnableIntentClassifier", enableIntent.ToString()));
+
+        await _settingsRepo.SetBatchAsync(batch);
+        _onIntentClassifierToggled?.Invoke(enableIntent);
 
         Close();
     }

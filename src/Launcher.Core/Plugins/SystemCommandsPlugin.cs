@@ -658,6 +658,11 @@ public class SystemCommandsPlugin : ISearchProvider
         }
 
         var results = new List<QueryResult>();
+        var unaccentQuery = string.IsNullOrEmpty(query)
+            ? string.Empty
+            : (VietnameseTextHelper.HasNonAscii(query.AsSpan())
+                ? VietnameseTextHelper.RemoveDiacritics(query)
+                : query);
 
         foreach (var cmd in _commands)
         {
@@ -671,11 +676,11 @@ public class SystemCommandsPlugin : ISearchProvider
                 continue;
             }
 
-            var titleScore = FuzzyMatcher.Score(cmd.Title, query);
+            var titleScore = FuzzyMatcher.Score(cmd.Title, query, unaccentQuery);
             var bestKeywordScore = 0.0;
             foreach (var kw in cmd.Keywords)
             {
-                var s = FuzzyMatcher.Score(kw, query);
+                var s = FuzzyMatcher.Score(kw, query, unaccentQuery);
                 if (s > bestKeywordScore) bestKeywordScore = s;
             }
 

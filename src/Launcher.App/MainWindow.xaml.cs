@@ -21,6 +21,29 @@ namespace Launcher.App;
 
 public partial class MainWindow : Window
 {
+    private static SolidColorBrush FreezeBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static readonly SolidColorBrush BrushEmerald = FreezeBrush(0x10, 0xB9, 0x81);
+    private static readonly SolidColorBrush BrushAmber = FreezeBrush(0xF5, 0x9E, 0x0B);
+    private static readonly SolidColorBrush BrushRed = FreezeBrush(0xEF, 0x44, 0x44);
+    private static readonly SolidColorBrush BrushSlate = FreezeBrush(0x64, 0x74, 0x8B);
+    private static readonly SolidColorBrush BrushBlue = FreezeBrush(0x3B, 0x82, 0xF6);
+
+    private static readonly SolidColorBrush BadgeBlue = FreezeBrush(0x25, 0x63, 0xEB);
+    private static readonly SolidColorBrush BadgeEmerald = FreezeBrush(0x10, 0xB9, 0x81);
+    private static readonly SolidColorBrush BadgeAmber = FreezeBrush(0xF5, 0x9E, 0x0B);
+    private static readonly SolidColorBrush BadgePurple = FreezeBrush(0xA8, 0x55, 0xF7);
+    private static readonly SolidColorBrush BadgeSearchBlue = FreezeBrush(0x3B, 0x82, 0xF6);
+    private static readonly SolidColorBrush BadgeRed = FreezeBrush(0xEF, 0x44, 0x44);
+    private static readonly SolidColorBrush BadgeIndigo = FreezeBrush(0x63, 0x66, 0xF1);
+    private static readonly SolidColorBrush BadgePink = FreezeBrush(0xEC, 0x48, 0x99);
+    private static readonly SolidColorBrush BadgeSky = FreezeBrush(0x02, 0x84, 0xC7);
+
     private readonly QueryPipeline _pipeline;
     private readonly ActionRunner _actionRunner;
     private readonly ISettingsRepository _settingsRepo;
@@ -33,6 +56,7 @@ public partial class MainWindow : Window
     private readonly IFileRepository? _fileRepo;
     private readonly GlobalHotkey _hotkey;
     private readonly DispatcherTimer _clockTimer;
+    private readonly object _searchCtsLock = new();
     private CancellationTokenSource? _searchCts;
     private SettingsWindow? _activeSettingsWindow;
     private MonitorTargetMode _monitorTargetMode = MonitorTargetMode.Cursor;
@@ -85,13 +109,12 @@ public partial class MainWindow : Window
             _aiPlugin.OnRequestOpenAiWindow = (prompt, model) => OpenAiStreamingWindow(prompt, model);
         }
 
-        // Clock / Date Timer - Updates date & time every second
+        // Clock / Date Timer - Updates date & time every second (only active when visible in Linux mode)
         _clockTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1)
         };
         _clockTimer.Tick += (s, e) => UpdateDateTimeDisplay();
-        _clockTimer.Start();
         UpdateDateTimeDisplay();
 
         _cmdFlushTimer = new DispatcherTimer
@@ -102,6 +125,7 @@ public partial class MainWindow : Window
 
         Loaded += OnLoaded;
         Closing += OnClosing;
+        IsVisibleChanged += OnIsVisibleChanged;
         ThemeManager.AppearanceChanged += OnAppearanceChanged;
         LocalizationService.LanguageChanged += OnLanguageChanged;
         Launcher.Core.Utilities.WindowsControlService.OnDarkModeChanged += OnWindowsDarkModeChangedCallback;
@@ -110,6 +134,9 @@ public partial class MainWindow : Window
         Launcher.Core.Utilities.WindowsControlService.OnBluetoothStateChanged += OnWindowsBluetoothStateChangedCallback;
     }
 
+    private static string? GetSetting(IReadOnlyDictionary<string, string> settings, string key) =>
+        settings.TryGetValue(key, out var val) ? val : null;
+
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         var helper = new WindowInteropHelper(this);
@@ -117,56 +144,59 @@ public partial class MainWindow : Window
         // 0. Enable Windows Hardware Blur (Acrylic / BlurBehind)
         ThemeManager.EnableWindowBlur(this);
 
+        // Batch-load all settings in a single SQLite query
+        var settings = await _settingsRepo.GetAllAsync();
+
         // 1. Load & Apply Saved Theme, Glass Appearance & Accent
-        var savedTheme = await _settingsRepo.GetAsync("AppTheme");
+        var savedTheme = GetSetting(settings, "AppTheme");
         var themeMode = ThemeMode.Windows11;
         if (!string.IsNullOrEmpty(savedTheme) && Enum.TryParse<ThemeMode>(savedTheme, true, out var parsedTheme))
         {
             themeMode = parsedTheme;
         }
 
-        var savedOsStyle = await _settingsRepo.GetAsync("AppOsStyle");
+        var savedOsStyle = GetSetting(settings, "AppOsStyle");
         var osStyle = OsStyle.Windows;
         if (!string.IsNullOrEmpty(savedOsStyle) && Enum.TryParse<OsStyle>(savedOsStyle, true, out var parsedOs))
         {
             osStyle = parsedOs;
         }
 
-        var savedUiStyle = await _settingsRepo.GetAsync("AppUiStyle");
+        var savedUiStyle = GetSetting(settings, "AppUiStyle");
         var uiStyle = UiStyle.ModernGlass;
         if (!string.IsNullOrEmpty(savedUiStyle) && Enum.TryParse<UiStyle>(savedUiStyle, true, out var parsedUiStyle))
         {
             uiStyle = parsedUiStyle;
         }
 
-        var savedForcedLight = await _settingsRepo.GetAsync("AppForcedLightMode");
+        var savedForcedLight = GetSetting(settings, "AppForcedLightMode");
         bool? forcedLight = null;
         if (!string.IsNullOrEmpty(savedForcedLight) && bool.TryParse(savedForcedLight, out var fl))
         {
             forcedLight = fl;
         }
 
-        var savedAccent = await _settingsRepo.GetAsync("AppAccentColor");
-        var savedUseWinAccent = await _settingsRepo.GetAsync("AppAccentFromWindows");
+        var savedAccent = GetSetting(settings, "AppAccentColor");
+        var savedUseWinAccent = GetSetting(settings, "AppAccentFromWindows");
         bool useWindowsAccent = bool.TryParse(savedUseWinAccent, out var uwa) && uwa;
 
-        var savedAccentOnBorder = await _settingsRepo.GetAsync("AppAccentOnBorder");
+        var savedAccentOnBorder = GetSetting(settings, "AppAccentOnBorder");
         bool accentOnBorder = bool.TryParse(savedAccentOnBorder, out var aob) && aob;
 
-        var savedGlassEnabled = await _settingsRepo.GetAsync("AppGlassEnabled");
+        var savedGlassEnabled = GetSetting(settings, "AppGlassEnabled");
         bool glassEnabled = string.IsNullOrWhiteSpace(savedGlassEnabled) || (bool.TryParse(savedGlassEnabled, out var ge) && ge);
 
-        var savedGlassTint = await _settingsRepo.GetAsync("AppGlassTintColor");
+        var savedGlassTint = GetSetting(settings, "AppGlassTintColor");
 
-        var savedGlassOpacityStr = await _settingsRepo.GetAsync("AppGlassOpacity");
+        var savedGlassOpacityStr = GetSetting(settings, "AppGlassOpacity");
         double glassOpacity = 0.85;
-        if (!string.IsNullOrWhiteSpace(savedGlassOpacityStr) && 
+        if (!string.IsNullOrWhiteSpace(savedGlassOpacityStr) &&
             double.TryParse(savedGlassOpacityStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedOpacity))
         {
             glassOpacity = parsedOpacity;
         }
 
-        var savedGlassTintWithAccent = await _settingsRepo.GetAsync("AppGlassTintWithAccent");
+        var savedGlassTintWithAccent = GetSetting(settings, "AppGlassTintWithAccent");
         bool glassTintWithAccent = bool.TryParse(savedGlassTintWithAccent, out var gtwa) && gtwa;
 
         ThemeManager.LoadConfiguration(
@@ -184,7 +214,7 @@ public partial class MainWindow : Window
         );
 
         // 2. Load & Register Hotkey
-        var savedHotkey = await _settingsRepo.GetAsync("AppHotkey");
+        var savedHotkey = GetSetting(settings, "AppHotkey");
         var modifiers = ModifierKeys.Alt;
         var key = Key.Space;
 
@@ -204,26 +234,26 @@ public partial class MainWindow : Window
         ShowInitialFeatureGuide();
 
         // 3. Load Monitor Target & Positioning Mode
-        var savedMonModeStr = await _settingsRepo.GetAsync("AppMonitorTargetMode");
+        var savedMonModeStr = GetSetting(settings, "AppMonitorTargetMode");
         if (!string.IsNullOrEmpty(savedMonModeStr) && Enum.TryParse<MonitorTargetMode>(savedMonModeStr, true, out var parsedMonMode))
         {
             _monitorTargetMode = parsedMonMode;
         }
 
-        _specificMonitorDevice = await _settingsRepo.GetAsync("AppMonitorSpecificDevice");
+        _specificMonitorDevice = GetSetting(settings, "AppMonitorSpecificDevice");
 
-        var savedPosModeStr = await _settingsRepo.GetAsync("AppWindowPositionMode");
+        var savedPosModeStr = GetSetting(settings, "AppWindowPositionMode");
         if (!string.IsNullOrEmpty(savedPosModeStr) && Enum.TryParse<WindowVerticalPosition>(savedPosModeStr, true, out var parsedPosMode))
         {
             _windowPositionMode = parsedPosMode;
         }
 
         // 3.1 Load Saved Window Custom Position
-        var savedCustomPosEnabled = await _settingsRepo.GetAsync("AppWindowCustomPositionEnabled");
+        var savedCustomPosEnabled = GetSetting(settings, "AppWindowCustomPositionEnabled");
         _hasCustomPosition = bool.TryParse(savedCustomPosEnabled, out var cpe) && cpe;
 
-        var savedPosX = await _settingsRepo.GetAsync("AppWindowCustomPositionX");
-        var savedPosY = await _settingsRepo.GetAsync("AppWindowCustomPositionY");
+        var savedPosX = GetSetting(settings, "AppWindowCustomPositionX");
+        var savedPosY = GetSetting(settings, "AppWindowCustomPositionY");
 
         if (_hasCustomPosition &&
             double.TryParse(savedPosX, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var px) &&
@@ -238,21 +268,21 @@ public partial class MainWindow : Window
         }
 
         // 3.2 Load Saved Window Dimensions
-        var savedWidthStr = await _settingsRepo.GetAsync("AppWindowWidth");
+        var savedWidthStr = GetSetting(settings, "AppWindowWidth");
         if (!string.IsNullOrEmpty(savedWidthStr) &&
             double.TryParse(savedWidthStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedWidth))
         {
             Width = Math.Clamp(parsedWidth, 520, 1200);
         }
 
-        var savedHeightStr = await _settingsRepo.GetAsync("AppWindowHeight");
+        var savedHeightStr = GetSetting(settings, "AppWindowHeight");
         if (!string.IsNullOrEmpty(savedHeightStr) &&
             double.TryParse(savedHeightStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedHeight))
         {
             Height = Math.Clamp(parsedHeight, 340, 860);
         }
 
-        await ReloadBehaviorSettingsAsync();
+        ApplyBehaviorSettings(settings);
         if (_showQuickStrip)
         {
             _ = RefreshQuickSystemStatesAsync();
@@ -260,6 +290,106 @@ public partial class MainWindow : Window
 
         MonitorService.PositionWindow(this, _monitorTargetMode, _specificMonitorDevice, _windowPositionMode, _hasCustomPosition, _customPositionX, _customPositionY);
         UpdateResetPositionButtonState();
+    }
+
+    private const int IdleTrimDelayMs = 15_000;
+    private CancellationTokenSource? _idleTrimCts;
+
+    private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        bool visible = e.NewValue is bool b && b;
+        try
+        {
+            if (visible)
+            {
+                CancelIdleTrim();
+                AmbientOrbsStoryboard?.Resume(AmbientRootGrid);
+            }
+            else
+            {
+                AmbientOrbsStoryboard?.Pause(AmbientRootGrid);
+                ScheduleIdleTrim();
+            }
+        }
+        catch { }
+
+        SyncClockTimerState();
+    }
+
+    private void CancelIdleTrim()
+    {
+        var cts = Interlocked.Exchange(ref _idleTrimCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+    }
+
+    private void ScheduleIdleTrim()
+    {
+        CancelIdleTrim();
+        var cts = new CancellationTokenSource();
+        _idleTrimCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(IdleTrimDelayMs, token);
+                if (token.IsCancellationRequested)
+                    return;
+
+                bool shouldTrim = false;
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested || IsVisible || (_activeSettingsWindow != null && _activeSettingsWindow.IsLoaded))
+                        return;
+
+                    if (!_rememberLastQuery && ResultsList.ItemsSource != null)
+                    {
+                        ResultsList.ItemsSource = null;
+                    }
+                    shouldTrim = true;
+                });
+
+                if (shouldTrim && !token.IsCancellationRequested)
+                {
+                    TrimProcessWorkingSet();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch { }
+        }, token);
+    }
+
+    private static void TrimProcessWorkingSet()
+    {
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetCurrentProcess();
+            SetProcessWorkingSetSize(proc.Handle, -1, -1);
+        }
+        catch { }
+    }
+
+    private void SyncClockTimerState()
+    {
+        if (IsVisible && ThemeManager.CurrentOsStyle == OsStyle.Linux)
+        {
+            UpdateDateTimeDisplay();
+            if (!_clockTimer.IsEnabled)
+            {
+                _clockTimer.Start();
+            }
+        }
+        else if (_clockTimer.IsEnabled)
+        {
+            _clockTimer.Stop();
+        }
     }
 
     private void UpdateDateTimeDisplay()
@@ -272,7 +402,7 @@ public partial class MainWindow : Window
 
     public void UpdateHotkeyBadge(string hotkeyText)
     {
-        // Hotkey badge removed from search bar for minimal visual clutter
+        (Application.Current as App)?.UpdateTrayHotkey(hotkeyText);
     }
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -283,8 +413,16 @@ public partial class MainWindow : Window
         Launcher.Core.Utilities.WindowsControlService.OnBluetoothStateChanged -= OnWindowsBluetoothStateChangedCallback;
         LocalizationService.LanguageChanged -= OnLanguageChanged;
         ThemeManager.AppearanceChanged -= OnAppearanceChanged;
+        CancelIdleTrim();
         _clockTimer.Stop();
         _cmdFlushTimer.Stop();
+        _toastTimer?.Stop();
+        lock (_searchCtsLock)
+        {
+            _searchCts?.Cancel();
+            _searchCts?.Dispose();
+            _searchCts = null;
+        }
         _commandCts?.Cancel();
         _commandCts?.Dispose();
         _hotkey.Dispose();
@@ -342,6 +480,10 @@ public partial class MainWindow : Window
 
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
 
     public void ToggleVisibility()
     {
@@ -523,12 +665,15 @@ public partial class MainWindow : Window
             return;
         }
 
-        // 2.2 Alt + Space: Toggle/Hide launcher and prevent Windows System Menu
+        // 2.2 Alt + Space: Prevent Windows System Menu; hide only when Alt+Space is the active launcher hotkey
         var isAlt = (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt;
         var altKey = e.Key == Key.System ? e.SystemKey : e.Key;
         if (isAlt && altKey == Key.Space)
         {
-            Hide();
+            if (_hotkey.Modifiers == ModifierKeys.Alt && _hotkey.Key == Key.Space)
+            {
+                Hide();
+            }
             e.Handled = true;
             return;
         }
@@ -775,7 +920,12 @@ public partial class MainWindow : Window
 
         if (string.IsNullOrWhiteSpace(query))
         {
-            _searchCts?.Cancel();
+            lock (_searchCtsLock)
+            {
+                _searchCts?.Cancel();
+                _searchCts?.Dispose();
+                _searchCts = null;
+            }
             CloseCommandOutputPanel();
             ShowInitialFeatureGuide();
             return;
@@ -788,9 +938,15 @@ public partial class MainWindow : Window
             CloseCommandOutputPanel();
         }
 
-        _searchCts?.Cancel();
-        _searchCts = new CancellationTokenSource();
-        var token = _searchCts.Token;
+        CancellationTokenSource cts;
+        lock (_searchCtsLock)
+        {
+            _searchCts?.Cancel();
+            _searchCts?.Dispose();
+            cts = new CancellationTokenSource();
+            _searchCts = cts;
+        }
+        var token = cts.Token;
 
         try
         {
@@ -975,7 +1131,7 @@ public partial class MainWindow : Window
                     {
                         ResultsList.Visibility = Visibility.Visible;
                         NoResultsPanel.Visibility = Visibility.Collapsed;
-                        StatusDot.Fill = (Brush)new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
+                        StatusDot.Fill = BrushEmerald;
                     }
                 }
                 else
@@ -984,7 +1140,7 @@ public partial class MainWindow : Window
                     {
                         ResultsList.Visibility = Visibility.Collapsed;
                         NoResultsPanel.Visibility = Visibility.Visible;
-                        StatusDot.Fill = (Brush)new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
+                        StatusDot.Fill = BrushAmber;
                     }
                 }
 
@@ -1001,6 +1157,10 @@ public partial class MainWindow : Window
         {
             // Ignore canceled debounce
         }
+        catch (ObjectDisposedException)
+        {
+            // Ignore disposed CancellationTokenSource from superseded query
+        }
     }
 
     private void ShowInitialFeatureGuide()
@@ -1009,7 +1169,7 @@ public partial class MainWindow : Window
         NoResultsPanel.Visibility = Visibility.Collapsed;
         ResultsList.Visibility = Visibility.Visible;
         ClearSearchButton.Visibility = Visibility.Collapsed;
-        StatusDot.Fill = (Brush)new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
+        StatusDot.Fill = BrushEmerald;
         StatusText.Text = LocalizationService.Get("Str_StatusReady");
         ResultsList.ItemsSource = guideItems;
         if (guideItems.Count > 0)
@@ -1104,10 +1264,13 @@ public partial class MainWindow : Window
     private async void ApplyPresetTheme(ThemeMode mode, string name)
     {
         ThemeManager.ApplyThemePreset(mode);
-        await _settingsRepo.SetAsync("AppTheme", mode.ToString());
-        await _settingsRepo.SetAsync("AppAccentFromWindows", (mode == ThemeMode.System).ToString());
-        await _settingsRepo.SetAsync("AppAccentColor", string.Empty);
-        await _settingsRepo.SetAsync("AppGlassTintColor", string.Empty);
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppTheme", mode.ToString()),
+            new("AppAccentFromWindows", (mode == ThemeMode.System).ToString()),
+            new("AppAccentColor", string.Empty),
+            new("AppGlassTintColor", string.Empty)
+        ]);
         UpdateOsAndModeUI();
         ShowToast($"Đã áp dụng {name}!");
     }
@@ -1207,7 +1370,7 @@ public partial class MainWindow : Window
 
             if (selected.Type == ResultType.Calculator)
             {
-                Clipboard.SetText(selected.Title);
+                SafeSetClipboardText(selected.Title);
                 StatusText.Text = $"📋 Đã sao chép kết quả: {selected.Title}";
                 Hide();
                 return;
@@ -1382,27 +1545,35 @@ public partial class MainWindow : Window
         }
     }
 
+    private static void SafeSetClipboardText(string text)
+    {
+        if (!string.IsNullOrEmpty(text))
+        {
+            Launcher.Core.Utilities.ClipboardHelper.SetText(text);
+        }
+    }
+
     private void CopySelectedPath()
     {
         if (ResultsList.SelectedItem is QueryResult selected)
         {
             if (selected.Type == ResultType.Calculator)
             {
-                Clipboard.SetText(selected.Title);
+                SafeSetClipboardText(selected.Title);
                 StatusText.Text = $"📋 Đã sao chép kết quả: {selected.Title}";
                 return;
             }
 
             if (selected.Type == ResultType.Command && selected.Metadata.TryGetValue("Command", out var cmd))
             {
-                Clipboard.SetText(cmd);
+                SafeSetClipboardText(cmd);
                 StatusText.Text = $"📋 Đã sao chép lệnh: {cmd}";
                 return;
             }
 
             if (selected.Type == ResultType.Url && selected.Metadata.TryGetValue("Url", out var url))
             {
-                Clipboard.SetText(url);
+                SafeSetClipboardText(url);
                 StatusText.Text = $"📋 Đã sao chép liên kết: {url}";
                 return;
             }
@@ -1410,7 +1581,7 @@ public partial class MainWindow : Window
             var targetPath = selected.Metadata.TryGetValue("Path", out var metaPath) ? metaPath : selected.Subtitle;
             if (!string.IsNullOrWhiteSpace(targetPath))
             {
-                Clipboard.SetText(targetPath);
+                SafeSetClipboardText(targetPath);
                 StatusText.Text = $"📋 Đã sao chép đường dẫn: {targetPath}";
             }
         }
@@ -1448,7 +1619,8 @@ public partial class MainWindow : Window
             _fileRepo,
             ApplyWindowSize,
             MoveWindowToPreset,
-            () => _ = ReloadBehaviorSettingsAsync())
+            () => _ = ReloadBehaviorSettingsAsync(),
+            enabled => { if (_aiPlugin != null) _aiPlugin.EnableIntentClassifier = enabled; })
         {
             Owner = this
         };
@@ -1458,16 +1630,22 @@ public partial class MainWindow : Window
 
     public async Task ReloadBehaviorSettingsAsync()
     {
-        var hideDeactStr = await _settingsRepo.GetAsync("AppHideOnDeactivate");
+        var settings = await _settingsRepo.GetAllAsync();
+        ApplyBehaviorSettings(settings);
+    }
+
+    private void ApplyBehaviorSettings(IReadOnlyDictionary<string, string> settings)
+    {
+        var hideDeactStr = GetSetting(settings, "AppHideOnDeactivate");
         _hideOnDeactivate = string.IsNullOrEmpty(hideDeactStr) || !bool.TryParse(hideDeactStr, out var hda) || hda;
 
-        var rememberStr = await _settingsRepo.GetAsync("AppRememberLastQuery");
+        var rememberStr = GetSetting(settings, "AppRememberLastQuery");
         _rememberLastQuery = bool.TryParse(rememberStr, out var rlm) && rlm;
 
-        var stripStr = await _settingsRepo.GetAsync("AppShowQuickStrip");
+        var stripStr = GetSetting(settings, "AppShowQuickStrip");
         _showQuickStrip = bool.TryParse(stripStr, out var sqs) && sqs;
 
-        var minTrayStr = await _settingsRepo.GetAsync("AppMinimizeToTray");
+        var minTrayStr = GetSetting(settings, "AppMinimizeToTray");
         _minimizeToTray = string.IsNullOrEmpty(minTrayStr) || !bool.TryParse(minTrayStr, out var mtt) || mtt;
 
         if (QuickSettingsStrip != null)
@@ -1486,8 +1664,11 @@ public partial class MainWindow : Window
         double clampedH = Math.Clamp(height, 340, 860);
         Width = clampedW;
         Height = clampedH;
-        await _settingsRepo.SetAsync("AppWindowWidth", ((int)Math.Round(clampedW)).ToString(System.Globalization.CultureInfo.InvariantCulture));
-        await _settingsRepo.SetAsync("AppWindowHeight", ((int)Math.Round(clampedH)).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppWindowWidth", ((int)Math.Round(clampedW)).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            new("AppWindowHeight", ((int)Math.Round(clampedH)).ToString(System.Globalization.CultureInfo.InvariantCulture))
+        ]);
 
         if (IsVisible)
         {
@@ -1706,8 +1887,11 @@ public partial class MainWindow : Window
 
     private async void OnResizeThumbDragCompleted(object sender, DragCompletedEventArgs e)
     {
-        await _settingsRepo.SetAsync("AppWindowWidth", ((int)Math.Round(Width)).ToString(System.Globalization.CultureInfo.InvariantCulture));
-        await _settingsRepo.SetAsync("AppWindowHeight", ((int)Math.Round(Height)).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppWindowWidth", ((int)Math.Round(Width)).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            new("AppWindowHeight", ((int)Math.Round(Height)).ToString(System.Globalization.CultureInfo.InvariantCulture))
+        ]);
         ShowToast(LocalizationService.CurrentLanguage == LocalizationService.English
             ? $"Resized window to {(int)Width} × {(int)Height} px"
             : $"Đã chỉnh kích cỡ cửa sổ: {(int)Width} × {(int)Height} px");
@@ -1722,17 +1906,23 @@ public partial class MainWindow : Window
         ToastShelf.BeginAnimation(UIElement.OpacityProperty, null);
         ToastShelf.Opacity = 1.0;
 
-        _toastTimer?.Stop();
-        _toastTimer = new System.Windows.Threading.DispatcherTimer
+        if (_toastTimer == null)
         {
-            Interval = TimeSpan.FromSeconds(2.0)
-        };
-        _toastTimer.Tick += (s, e) =>
+            _toastTimer = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(2.0)
+            };
+            _toastTimer.Tick += (s, e) =>
+            {
+                _toastTimer.Stop();
+                var anim = new System.Windows.Media.Animation.DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(250));
+                ToastShelf.BeginAnimation(UIElement.OpacityProperty, anim);
+            };
+        }
+        else
         {
             _toastTimer.Stop();
-            var anim = new System.Windows.Media.Animation.DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(250));
-            ToastShelf.BeginAnimation(UIElement.OpacityProperty, anim);
-        };
+        }
         _toastTimer.Start();
     }
 
@@ -1777,6 +1967,8 @@ public partial class MainWindow : Window
         if (OrbPrimary != null) OrbPrimary.Opacity = isLight ? 0.04 : 0.09;
         if (OrbSecondary != null) OrbSecondary.Opacity = isLight ? 0.03 : 0.07;
         if (OrbTertiary != null) OrbTertiary.Opacity = isLight ? 0.02 : 0.05;
+
+        SyncClockTimerState();
     }
 
     #region Horizontal Quick Settings Strip Handlers (Windows Search 2025 Inline Toggles)
@@ -1804,9 +1996,7 @@ public partial class MainWindow : Window
         }
         if (QuickEnergySaverDot != null)
         {
-            QuickEnergySaverDot.Fill = isNowOn
-                ? new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81))
-                : new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+            QuickEnergySaverDot.Fill = isNowOn ? BrushEmerald : BrushSlate;
         }
         if (QuickEnergySaverBtn != null)
         {
@@ -1912,9 +2102,7 @@ public partial class MainWindow : Window
         }
         if (QuickWifiDot != null)
         {
-            QuickWifiDot.Fill = isOn
-                ? new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81))
-                : new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+            QuickWifiDot.Fill = isOn ? BrushEmerald : BrushSlate;
         }
         if (QuickWifiBtn != null)
         {
@@ -1932,9 +2120,7 @@ public partial class MainWindow : Window
         }
         if (QuickBluetoothDot != null)
         {
-            QuickBluetoothDot.Fill = isOn
-                ? new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6))
-                : new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+            QuickBluetoothDot.Fill = isOn ? BrushBlue : BrushSlate;
         }
         if (QuickBluetoothBtn != null)
         {
@@ -2070,56 +2256,62 @@ public partial class MainWindow : Window
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoTerminal");
             SearchPrefixText.Text = "PowerShell";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0x25, 0x63, 0xEB)); // Blue
+            SearchPrefixBadge.Background = BadgeBlue;
         }
         else if (q.StartsWith(">"))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoTerminal");
             SearchPrefixText.Text = "Lệnh Shell";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)); // Emerald
+            SearchPrefixBadge.Background = BadgeEmerald;
         }
-        else if (q.StartsWith("calc ", StringComparison.OrdinalIgnoreCase) || IsMathExpression(q))
+        else if (q.StartsWith("calc ", StringComparison.OrdinalIgnoreCase) ||
+                 q.StartsWith("calc:", StringComparison.OrdinalIgnoreCase) ||
+                 q.Equals("calc", StringComparison.OrdinalIgnoreCase) ||
+                 q.StartsWith("=") ||
+                 IsMathExpression(q))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoCalculator");
             SearchPrefixText.Text = "Máy tính";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)); // Amber
+            SearchPrefixBadge.Background = BadgeAmber;
         }
-        else if (q.StartsWith("ai ", StringComparison.OrdinalIgnoreCase) || q.StartsWith("? "))
+        else if (q.StartsWith("ai ", StringComparison.OrdinalIgnoreCase) ||
+                 q.StartsWith("ai:", StringComparison.OrdinalIgnoreCase) ||
+                 q.StartsWith("? "))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoSparkle");
             SearchPrefixText.Text = "Trợ lý AI";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0xA8, 0x55, 0xF7)); // Purple
+            SearchPrefixBadge.Background = BadgePurple;
         }
         else if (q.StartsWith("g ", StringComparison.OrdinalIgnoreCase))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoGlobe");
             SearchPrefixText.Text = "Google";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)); // Blue
+            SearchPrefixBadge.Background = BadgeSearchBlue;
         }
         else if (q.StartsWith("yt ", StringComparison.OrdinalIgnoreCase))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoGlobe");
             SearchPrefixText.Text = "YouTube";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)); // Red
+            SearchPrefixBadge.Background = BadgeRed;
         }
         else if (q.StartsWith("gh ", StringComparison.OrdinalIgnoreCase))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoGlobe");
             SearchPrefixText.Text = "GitHub";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0x63, 0x66, 0xF1)); // Indigo
+            SearchPrefixBadge.Background = BadgeIndigo;
         }
         else if (q.StartsWith("sys ", StringComparison.OrdinalIgnoreCase) || q.StartsWith("win ", StringComparison.OrdinalIgnoreCase))
         {
             SearchPrefixBadge.Visibility = Visibility.Visible;
             SearchPrefixIcon.Data = (Geometry)FindResource("GeoSettings");
             SearchPrefixText.Text = "Hệ thống";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0xEC, 0x48, 0x99)); // Pink
+            SearchPrefixBadge.Background = BadgePink;
         }
         else if (q.StartsWith("pdf:", StringComparison.OrdinalIgnoreCase) ||
                  q.StartsWith("doc:", StringComparison.OrdinalIgnoreCase) ||
@@ -2136,7 +2328,7 @@ public partial class MainWindow : Window
             var colonIdx = q.IndexOf(':');
             var filterTag = q[..colonIdx].ToUpperInvariant();
             SearchPrefixText.Text = $"Bộ lọc: {filterTag}";
-            SearchPrefixBadge.Background = new SolidColorBrush(Color.FromRgb(0x02, 0x84, 0xC7)); // Sky Blue
+            SearchPrefixBadge.Background = BadgeSky;
         }
         else
         {
@@ -2147,8 +2339,7 @@ public partial class MainWindow : Window
     private static bool IsMathExpression(string q)
     {
         if (string.IsNullOrWhiteSpace(q)) return false;
-        var mathChars = new[] { '+', '-', '*', '/', '^', '%', '=' };
-        return q.Any(c => mathChars.Contains(c)) && q.Any(char.IsDigit);
+        return Launcher.Core.Utilities.CalculatorEvaluator.TryEvaluate(q, out _, out _);
     }
 
     #region Inline Shell Command Runner
@@ -2175,9 +2366,8 @@ public partial class MainWindow : Window
         CommandOutputPanel.Visibility = Visibility.Visible;
         CmdStopBtn.Visibility = Visibility.Visible;
 
-        var amberBrush = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
-        CmdStatusDot.Fill = amberBrush;
-        StatusDot.Fill = amberBrush;
+        CmdStatusDot.Fill = BrushAmber;
+        StatusDot.Fill = BrushAmber;
         CmdHeaderCommandText.Text = (usePowerShell ? "PS> " : "> ") + command;
         CmdHeaderMetaText.Text = isEn ? $"Running · {_shellWorkingDir}" : $"Đang chạy · {_shellWorkingDir}";
         StatusText.Text = isEn ? "Running command..." : "Đang chạy lệnh...";
@@ -2233,7 +2423,7 @@ public partial class MainWindow : Window
         Brush statusBrush;
         if (result.WasCanceled)
         {
-            statusBrush = amberBrush;
+            statusBrush = BrushAmber;
             CmdHeaderMetaText.Text = isEn
                 ? $"Stopped · {durationLabel} · {_shellWorkingDir}"
                 : $"Đã dừng · {durationLabel} · {_shellWorkingDir}";
@@ -2241,13 +2431,13 @@ public partial class MainWindow : Window
         }
         else if (result.ExitCode == 0)
         {
-            statusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
+            statusBrush = BrushEmerald;
             CmdHeaderMetaText.Text = $"Exit 0 · {durationLabel} · {_shellWorkingDir}";
             StatusText.Text = $"Exit 0 · {durationLabel}";
         }
         else
         {
-            statusBrush = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+            statusBrush = BrushRed;
             CmdHeaderMetaText.Text = $"Exit {result.ExitCode} · {durationLabel} · {_shellWorkingDir}";
             StatusText.Text = $"Exit {result.ExitCode} · {durationLabel}";
         }
@@ -2315,7 +2505,7 @@ public partial class MainWindow : Window
         var text = CommandOutputTextBox?.Text;
         if (!string.IsNullOrEmpty(text))
         {
-            Clipboard.SetText(text);
+            SafeSetClipboardText(text);
             ShowToast(LocalizationService.CurrentLanguage == LocalizationService.English
                 ? "📋 Command output copied"
                 : "📋 Đã sao chép kết quả lệnh");
@@ -2403,9 +2593,12 @@ public partial class MainWindow : Window
         _customPositionX = left;
         _customPositionY = top;
 
-        await _settingsRepo.SetAsync("AppWindowCustomPositionEnabled", "true");
-        await _settingsRepo.SetAsync("AppWindowCustomPositionX", left.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        await _settingsRepo.SetAsync("AppWindowCustomPositionY", top.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        await _settingsRepo.SetBatchAsync(
+        [
+            new("AppWindowCustomPositionEnabled", "true"),
+            new("AppWindowCustomPositionX", left.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            new("AppWindowCustomPositionY", top.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        ]);
 
         UpdateResetPositionButtonState();
         ShowToast($"📍 Đã lưu vị trí cửa sổ (X: {(int)left}, Y: {(int)top})");

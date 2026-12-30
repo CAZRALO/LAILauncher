@@ -14,11 +14,16 @@ public class AppIndexer : ISearchProvider
     {
         public required AppEntity App { get; init; }
         public required string[] Keywords { get; init; }
+        public required string[] UnaccentKeywords { get; init; }
+        public required string[] NormalizedKeywords { get; init; }
+        public required string[] UnaccentNormalizedKeywords { get; init; }
         public required string Subtitle { get; init; }
         public required string Glyph { get; init; }
         public required double LaunchBonus { get; init; }
         public required List<ResultAction> Actions { get; init; }
-        public required string? UnaccentName { get; init; }
+        public required string UnaccentName { get; init; }
+        public required string NormalizedName { get; init; }
+        public required string UnaccentNormalizedName { get; init; }
     }
 
     private readonly IAppRepository _appRepository;
@@ -35,26 +40,78 @@ public class AppIndexer : ISearchProvider
         _appRepository = appRepository;
     }
 
+    private static CachedAppEntry BuildCachedEntry(AppEntity app)
+    {
+        var hasNonAscii = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(app.Name.AsSpan());
+        var unaccentName = hasNonAscii ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(app.Name) : app.Name;
+        var normName = FuzzyMatcher.Normalize(app.Name);
+        var unaccentNormName = ReferenceEquals(unaccentName, app.Name) ? normName : FuzzyMatcher.Normalize(unaccentName);
+
+        var keywords = AppKeywordHelper.GetKeywords(app.Name, app.Path).ToArray();
+        var unaccentKeywords = new string[keywords.Length];
+        var normKeywords = new string[keywords.Length];
+        var unaccentNormKeywords = new string[keywords.Length];
+        for (int k = 0; k < keywords.Length; k++)
+        {
+            var kw = keywords[k];
+            var unaccentKw = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(kw.AsSpan())
+                ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(kw)
+                : kw;
+            var normKw = FuzzyMatcher.Normalize(kw);
+            unaccentKeywords[k] = unaccentKw;
+            normKeywords[k] = normKw;
+            unaccentNormKeywords[k] = ReferenceEquals(unaccentKw, kw) ? normKw : FuzzyMatcher.Normalize(unaccentKw);
+        }
+
+        return new CachedAppEntry
+        {
+            App = app,
+            Keywords = keywords,
+            UnaccentKeywords = unaccentKeywords,
+            NormalizedKeywords = normKeywords,
+            UnaccentNormalizedKeywords = unaccentNormKeywords,
+            Subtitle = FormatSubtitle(app),
+            Glyph = GetGlyphForApp(app),
+            LaunchBonus = Math.Min(25.0, app.LaunchCount * 3.0),
+            Actions = BuildActions(app),
+            UnaccentName = unaccentName,
+            NormalizedName = normName,
+            UnaccentNormalizedName = unaccentNormName
+        };
+    }
+
     private void UpdateCache(IEnumerable<AppEntity> apps)
     {
         lock (_lock)
         {
             _cachedApps.Clear();
             _cachedApps.AddRange(apps);
-            _cachedEntries = _cachedApps.Select(app =>
+            _cachedEntries = _cachedApps.Select(BuildCachedEntry).ToArray();
+        }
+    }
+
+    public void NotifyAppLaunched(string appId)
+    {
+        if (string.IsNullOrWhiteSpace(appId))
+            return;
+
+        lock (_lock)
+        {
+            var idx = _cachedApps.FindIndex(a => string.Equals(a.Id, appId, StringComparison.Ordinal));
+            if (idx < 0)
+                return;
+
+            var app = _cachedApps[idx];
+            app.LaunchCount++;
+            app.LastUsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            var updatedEntries = new CachedAppEntry[_cachedEntries.Length];
+            Array.Copy(_cachedEntries, updatedEntries, _cachedEntries.Length);
+            if (idx < updatedEntries.Length)
             {
-                var hasNonAscii = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(app.Name.AsSpan());
-                return new CachedAppEntry
-                {
-                    App = app,
-                    Keywords = AppKeywordHelper.GetKeywords(app.Name, app.Path).ToArray(),
-                    Subtitle = FormatSubtitle(app),
-                    Glyph = GetGlyphForApp(app),
-                    LaunchBonus = Math.Min(25.0, app.LaunchCount * 3.0),
-                    Actions = BuildActions(app),
-                    UnaccentName = hasNonAscii ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(app.Name) : app.Name
-                };
-            }).ToArray();
+                updatedEntries[idx] = BuildCachedEntry(app);
+            }
+            _cachedEntries = updatedEntries;
         }
     }
 
@@ -193,21 +250,35 @@ public class AppIndexer : ISearchProvider
         }
 
         var results = new List<QueryResult>();
-        var unaccentQuery = Launcher.Core.Utilities.VietnameseTextHelper.HasNonAscii(query.AsSpan())
-            ? Launcher.Core.Utilities.VietnameseTextHelper.RemoveDiacritics(query)
-            : query;
+        var preparedQuery = FuzzyMatcher.PrepareQuery(query);
 
         for (int i = 0; i < entries.Length; i++)
         {
+            if (context.CancellationToken.IsCancellationRequested)
+                break;
+
             var entry = entries[i];
-            var nameScore = FuzzyMatcher.Score(entry.App.Name, query, unaccentQuery, entry.UnaccentName);
+            var nameScore = FuzzyMatcher.Score(
+                entry.App.Name,
+                in preparedQuery,
+                entry.UnaccentName,
+                entry.NormalizedName,
+                entry.UnaccentNormalizedName);
 
             // Match against keywords, aliases, executable tokens from pre-indexed cache
             var bestKeywordScore = 0.0;
             var keywords = entry.Keywords;
+            var unaccentKeywords = entry.UnaccentKeywords;
+            var normKeywords = entry.NormalizedKeywords;
+            var unaccentNormKeywords = entry.UnaccentNormalizedKeywords;
             for (int k = 0; k < keywords.Length; k++)
             {
-                var kwScore = FuzzyMatcher.Score(keywords[k], query, unaccentQuery);
+                var kwScore = FuzzyMatcher.Score(
+                    keywords[k],
+                    in preparedQuery,
+                    unaccentKeywords[k],
+                    normKeywords[k],
+                    unaccentNormKeywords[k]);
                 if (kwScore > bestKeywordScore)
                 {
                     bestKeywordScore = kwScore;
@@ -277,7 +348,9 @@ public class AppIndexer : ISearchProvider
             ActionRunner.CreateProcessAction(app.Path, app.Arguments, runAsAdmin: true, customName: "Chạy dưới quyền Administrator")
         };
 
-        if (File.Exists(app.Path))
+        if (!app.Path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) &&
+            Path.IsPathRooted(app.Path) &&
+            File.Exists(app.Path))
         {
             actions.Add(ActionRunner.CreateOpenFolderAction(app.Path));
         }

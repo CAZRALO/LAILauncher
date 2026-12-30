@@ -21,6 +21,27 @@ public static class CalculatorEvaluator
         RegexOptions.Compiled
     );
 
+    private static readonly Regex MultiplyXPattern = new(
+        @"(?<=[\d\)])\s*[xX]\s*(?=[\d\(])",
+        RegexOptions.Compiled
+    );
+
+    private static readonly Regex OfOperatorPattern = new(@"\bof\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ModOperatorPattern = new(@"\bmod\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex PercentPattern = new(@"(?<val>(\d+(?:\.\d+)?|\)))\s*%(?!\s*\d)", RegexOptions.Compiled);
+    private static readonly Regex PiConstPattern = new(@"\bpi\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex EConstPattern = new(@"\be\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SqrtPattern = new(@"sqrt\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SinPattern = new(@"sin\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex CosPattern = new(@"cos\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex TanPattern = new(@"tan\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex AbsPattern = new(@"abs\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex LogPattern = new(@"log\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex LnPattern = new(@"ln\(([^()]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex PowerPattern = new(@"(\([^()]+\)|[\d\.]+)\s*\^\s*(\([^()]+\)|[\d\.]+)", RegexOptions.Compiled);
+    private static readonly Regex IntDivLeftPattern = new(@"(?<![\.\d])(\d+)(?![\.\d])(?=\s*/)", RegexOptions.Compiled);
+    private static readonly Regex IntDivRightPattern = new(@"(?<=/\s*)(?<![\.\d])(\d+)(?![\.\d])", RegexOptions.Compiled);
+
     [ThreadStatic]
     private static DataTable? _threadDataTable;
 
@@ -358,16 +379,16 @@ public static class CalculatorEvaluator
         formatted = string.Empty;
 
         var expr = expression.Trim()
-            .Replace("x", "*", StringComparison.OrdinalIgnoreCase)
             .Replace("×", "*")
             .Replace("÷", "/")
             .Replace(",", ".");
 
-        // Support 'of' as '*' (e.g. "20% of 500")
-        expr = Regex.Replace(expr, @"\bof\b", "*", RegexOptions.IgnoreCase);
+        // Replace 'x' / 'X' only when used as multiplication operator between numbers/parentheses
+        expr = MultiplyXPattern.Replace(expr, " * ");
 
-        // Support 'mod' as '%' (modulo)
-        expr = Regex.Replace(expr, @"\bmod\b", "%", RegexOptions.IgnoreCase);
+        // Support 'of' as '*' (e.g. "20% of 500") and 'mod' as '%' (modulo)
+        expr = OfOperatorPattern.Replace(expr, "*");
+        expr = ModOperatorPattern.Replace(expr, "%");
 
         // Check if string contains math symbols or functions or explicit calc
         var hasMathOp = expr.Any(c => c is '+' or '-' or '*' or '/' or '^' or '%');
@@ -375,6 +396,9 @@ public static class CalculatorEvaluator
             || expr.Contains("sin", StringComparison.OrdinalIgnoreCase)
             || expr.Contains("cos", StringComparison.OrdinalIgnoreCase)
             || expr.Contains("tan", StringComparison.OrdinalIgnoreCase)
+            || expr.Contains("abs", StringComparison.OrdinalIgnoreCase)
+            || expr.Contains("log", StringComparison.OrdinalIgnoreCase)
+            || expr.Contains("ln", StringComparison.OrdinalIgnoreCase)
             || expr.Contains("pi", StringComparison.OrdinalIgnoreCase);
 
         if (!hasMathOp && !hasMathFunc && !isExplicitCalc)
@@ -387,62 +411,49 @@ public static class CalculatorEvaluator
         {
             // Percentage support: understand % as /100.0 (e.g., 20% -> (20 / 100.0), 50 * 20% -> 10, (10+20)% -> 0.3)
             // If % is followed by a number (like "10 % 3"), it's modulo, so only convert % if not followed by a digit.
-            expr = Regex.Replace(expr, @"(?<val>(\d+(?:\.\d+)?|\)))\s*%(?!\s*\d)", m =>
+            expr = PercentPattern.Replace(expr, m =>
             {
                 var val = m.Groups["val"].Value;
-                if (val == ")")
-                    return ") / 100.0";
-                return $"({val} / 100.0)";
+                return val == ")" ? ") / 100.0" : $"({val} / 100.0)";
             });
 
             // Replace constants
-            expr = Regex.Replace(expr, @"\bpi\b", Math.PI.ToString(CultureInfo.InvariantCulture), RegexOptions.IgnoreCase);
-            expr = Regex.Replace(expr, @"\be\b", Math.E.ToString(CultureInfo.InvariantCulture), RegexOptions.IgnoreCase);
+            expr = PiConstPattern.Replace(expr, Math.PI.ToString(CultureInfo.InvariantCulture));
+            expr = EConstPattern.Replace(expr, Math.E.ToString(CultureInfo.InvariantCulture));
 
-            // Replace sqrt(x)
-            expr = Regex.Replace(expr, @"sqrt\(([^)]+)\)", m =>
+            // Replace math functions (iteratively to support nested calls like sqrt(abs(-16)))
+            for (int pass = 0; pass < 4; pass++)
             {
-                var inner = m.Groups[1].Value.Trim();
-                if (double.TryParse(inner, NumberStyles.Any, CultureInfo.InvariantCulture, out var val) || TryEvaluate(inner, out val, out _))
-                    return Math.Sqrt(val).ToString(CultureInfo.InvariantCulture);
-                return m.Value;
-            }, RegexOptions.IgnoreCase);
+                string prev = expr;
+                expr = ReplaceMathFunc(expr, SqrtPattern, Math.Sqrt);
+                expr = ReplaceMathFunc(expr, SinPattern, Math.Sin);
+                expr = ReplaceMathFunc(expr, CosPattern, Math.Cos);
+                expr = ReplaceMathFunc(expr, TanPattern, Math.Tan);
+                expr = ReplaceMathFunc(expr, AbsPattern, Math.Abs);
+                expr = ReplaceMathFunc(expr, LogPattern, Math.Log10);
+                expr = ReplaceMathFunc(expr, LnPattern, Math.Log);
+                if (expr == prev) break;
+            }
 
-            // Replace sin(x)
-            expr = Regex.Replace(expr, @"sin\(([^)]+)\)", m =>
+            // Handle Power ^ (supports parenthesized bases/exponents like (2+3)^2)
+            for (int pass = 0; pass < 8 && expr.Contains('^'); pass++)
             {
-                var inner = m.Groups[1].Value.Trim();
-                if (double.TryParse(inner, NumberStyles.Any, CultureInfo.InvariantCulture, out var val) || TryEvaluate(inner, out val, out _))
-                    return Math.Sin(val).ToString(CultureInfo.InvariantCulture);
-                return m.Value;
-            }, RegexOptions.IgnoreCase);
-
-            // Replace cos(x)
-            expr = Regex.Replace(expr, @"cos\(([^)]+)\)", m =>
-            {
-                var inner = m.Groups[1].Value.Trim();
-                if (double.TryParse(inner, NumberStyles.Any, CultureInfo.InvariantCulture, out var val) || TryEvaluate(inner, out val, out _))
-                    return Math.Cos(val).ToString(CultureInfo.InvariantCulture);
-                return m.Value;
-            }, RegexOptions.IgnoreCase);
-
-            // Handle Power ^
-            if (expr.Contains('^'))
-            {
-                expr = Regex.Replace(expr, @"([\d\.]+)\s*\^\s*([\d\.]+)", m =>
+                string prev = expr;
+                expr = PowerPattern.Replace(expr, m =>
                 {
-                    if (double.TryParse(m.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var b) &&
-                        double.TryParse(m.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var p))
+                    if (TryParseOrEvaluate(m.Groups[1].Value, out var b) &&
+                        TryParseOrEvaluate(m.Groups[2].Value, out var p))
                     {
                         return Math.Pow(b, p).ToString(CultureInfo.InvariantCulture);
                     }
                     return m.Value;
                 });
+                if (expr == prev) break;
             }
 
             // Ensure floating point division between integers: e.g. "5 / 2" -> "5.0 / 2.0", "10 / 2 / 5" -> "10.0 / 2.0 / 5.0"
-            expr = Regex.Replace(expr, @"(?<![\.\d])(\d+)(?![\.\d])(?=\s*/)", "$1.0");
-            expr = Regex.Replace(expr, @"(?<=/\s*)(?<![\.\d])(\d+)(?![\.\d])", "$1.0");
+            expr = IntDivLeftPattern.Replace(expr, "$1.0");
+            expr = IntDivRightPattern.Replace(expr, "$1.0");
 
             _threadDataTable ??= new DataTable();
             var res = _threadDataTable.Compute(expr, null);
@@ -462,5 +473,27 @@ public static class CalculatorEvaluator
         }
 
         return false;
+    }
+
+    private static string ReplaceMathFunc(string expr, Regex pattern, Func<double, double> fn)
+    {
+        return pattern.Replace(expr, m =>
+        {
+            var inner = m.Groups[1].Value.Trim();
+            if (TryParseOrEvaluate(inner, out var val))
+            {
+                var computed = fn(val);
+                if (!double.IsNaN(computed) && !double.IsInfinity(computed))
+                    return computed.ToString(CultureInfo.InvariantCulture);
+            }
+            return m.Value;
+        });
+    }
+
+    private static bool TryParseOrEvaluate(string token, out double value)
+    {
+        var trimmed = token.Trim();
+        return double.TryParse(trimmed, NumberStyles.Any, CultureInfo.InvariantCulture, out value)
+            || TryEvaluate(trimmed, out value, out _);
     }
 }
